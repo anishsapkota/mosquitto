@@ -234,9 +234,53 @@ static void update_commit_index(void)
 }
 
 
+static void complete_pending_ops(uint64_t committed_index)
+{
+    struct raft_pending_op *op, *prev, *next;
+
+    if (!cluster) return;
+
+    prev = NULL;
+    op = cluster->pending_ops;
+
+    while (op) {
+        next = op->next;
+
+        if (op->log_index <= committed_index) {
+            /* Operation is committed - invoke callback */
+            if (op->callback && op->context) {
+                op->callback(op->context, op->user_data, MOSQ_ERR_SUCCESS);
+            }
+
+            /* Remove from list */
+            if (prev) {
+                prev->next = next;
+            } else {
+                cluster->pending_ops = next;
+            }
+
+            /* Free user data and op */
+            if (op->user_data) {
+                mosquitto__free(op->user_data);
+            }
+            mosquitto__free(op);
+
+            op = next;
+        } else {
+            prev = op;
+            op = next;
+        }
+    }
+}
+
+
 static void apply_committed_entries(void)
 {
+    uint64_t old_commit_index;
+
     if (!cluster) return;
+
+    old_commit_index = cluster->last_applied;
 
     while (cluster->last_applied < cluster->commit_index) {
         cluster->last_applied++;
@@ -249,6 +293,11 @@ static void apply_committed_entries(void)
             raft_state_machine_apply(data, data_len, cluster->last_applied, term);
             mosquitto__free(data);
         }
+    }
+
+    /* Complete any pending ops that are now committed */
+    if (cluster->last_applied > old_commit_index) {
+        complete_pending_ops(cluster->last_applied);
     }
 }
 
@@ -493,6 +542,7 @@ int raft_cluster_init(struct raft_cluster_config *config)
         new_peer->node_id = src_peer->node_id;
         new_peer->address = mosquitto__strdup(src_peer->address);
         new_peer->port = src_peer->port;
+        new_peer->mqtt_port = src_peer->mqtt_port;
         new_peer->sock = -1;
         new_peer->next = NULL;
 
@@ -723,11 +773,16 @@ int raft_cluster_get_leader_address(char *address, size_t address_len)
         return MOSQ_ERR_NOT_FOUND;
     }
 
-    /* Find leader in peers */
+    /* If we are the leader, this shouldn't be called for redirect */
+    if (cluster->leader_id == cluster->config.node_id) {
+        return MOSQ_ERR_NOT_FOUND;
+    }
+
+    /* Find leader in peers and return MQTT address (not raft address) */
     struct raft_peer *peer = cluster->config.peers;
     while (peer) {
         if (peer->node_id == cluster->leader_id) {
-            snprintf(address, address_len, "%s:%d", peer->address, peer->port);
+            snprintf(address, address_len, "%s:%d", peer->address, peer->mqtt_port);
             return MOSQ_ERR_SUCCESS;
         }
         peer = peer->next;
@@ -744,11 +799,29 @@ int raft_cluster_get_node_id(void)
 
 
 /* ============================================================
+ * Public API - Additional State Queries
+ * ============================================================ */
+
+uint64_t raft_cluster_get_commit_index(void)
+{
+    return cluster ? cluster->commit_index : 0;
+}
+
+
+bool raft_cluster_is_committed(uint64_t log_index)
+{
+    return cluster && log_index <= cluster->commit_index;
+}
+
+
+/* ============================================================
  * Public API - Replication Operations
  * ============================================================ */
 
-static int propose_entry(const uint8_t *entry_data, size_t entry_len,
-                        struct mosquitto *context, int op_type)
+static int propose_entry_internal(const uint8_t *entry_data, size_t entry_len,
+                                  struct mosquitto *context, int op_type,
+                                  raft_commit_callback callback, void *user_data,
+                                  size_t user_data_len, uint64_t *log_index_out)
 {
     if (!cluster || !cluster->running) {
         return MOSQ_ERR_UNKNOWN;
@@ -766,12 +839,20 @@ static int propose_entry(const uint8_t *entry_data, size_t entry_len,
         return rc;
     }
 
-    /* Track pending operation */
+    /* Track pending operation with callback */
     struct raft_pending_op *op = mosquitto__calloc(1, sizeof(struct raft_pending_op));
     if (op) {
         op->log_index = new_index;
         op->context = context;
         op->op_type = op_type;
+        op->callback = callback;
+        if (user_data && user_data_len > 0) {
+            op->user_data = mosquitto__malloc(user_data_len);
+            if (op->user_data) {
+                memcpy(op->user_data, user_data, user_data_len);
+                op->user_data_len = user_data_len;
+            }
+        }
         op->next = cluster->pending_ops;
         cluster->pending_ops = op;
     }
@@ -789,7 +870,19 @@ static int propose_entry(const uint8_t *entry_data, size_t entry_len,
         );
     }
 
+    if (log_index_out) {
+        *log_index_out = new_index;
+    }
+
     return MOSQ_ERR_SUCCESS;
+}
+
+
+static int propose_entry(const uint8_t *entry_data, size_t entry_len,
+                        struct mosquitto *context, int op_type)
+{
+    return propose_entry_internal(entry_data, entry_len, context, op_type,
+                                  NULL, NULL, 0, NULL);
 }
 
 
@@ -810,6 +903,29 @@ int raft_propose_subscribe(struct mosquitto *context, const char *topic,
     }
 
     return propose_entry(buf, len, context, MOSQ_RAFT_SUBSCRIBE);
+}
+
+
+int raft_propose_subscribe_async(struct mosquitto *context, const char *topic,
+                                 uint8_t qos, uint32_t identifier, int options,
+                                 raft_commit_callback callback, void *user_data,
+                                 size_t user_data_len, uint64_t *log_index_out)
+{
+    uint8_t buf[1024];
+    int len;
+
+    if (!context || !context->id || !topic) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    len = raft_log_serialize_subscribe(context->id, topic, qos, identifier,
+                                       (uint8_t)options, buf, sizeof(buf));
+    if (len < 0) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    return propose_entry_internal(buf, len, context, MOSQ_RAFT_SUBSCRIBE,
+                                  callback, user_data, user_data_len, log_index_out);
 }
 
 

@@ -588,7 +588,14 @@ int main(int argc, char *argv[])
 		cluster_config.heartbeat_interval_ms = config.cluster_heartbeat_interval;
 		cluster_config.data_dir = config.cluster_data_dir;
 
-		/* Parse peer strings (format: "host:port") into linked list */
+		/* Get local MQTT port from first listener */
+		if(config.listener_count > 0){
+			cluster_config.local_mqtt_port = config.listeners[0].port;
+		}else{
+			cluster_config.local_mqtt_port = 1883; /* Default MQTT port */
+		}
+
+		/* Parse peer strings (format: "host:raft_port:mqtt_port" or "host:raft_port") */
 		for(int i = 0; i < config.cluster_peer_count; i++){
 			struct raft_peer *peer = mosquitto__calloc(1, sizeof(struct raft_peer));
 			if(!peer){
@@ -603,20 +610,34 @@ int main(int argc, char *argv[])
 				return MOSQ_ERR_NOMEM;
 			}
 
-			/* Parse "host:port" */
+			/* Parse "host:raft_port:mqtt_port" or "host:raft_port" */
 			char *peer_str = config.cluster_peers[i];
-			char *colon = strrchr(peer_str, ':');
-			if(colon){
-				size_t addr_len = (size_t)(colon - peer_str);
+			char *first_colon = strchr(peer_str, ':');
+			char *last_colon = strrchr(peer_str, ':');
+			if(first_colon && last_colon && first_colon != last_colon){
+				/* Format: "host:raft_port:mqtt_port" */
+				size_t addr_len = (size_t)(first_colon - peer_str);
 				peer->address = mosquitto__malloc(addr_len + 1);
 				if(peer->address){
 					memcpy(peer->address, peer_str, addr_len);
 					peer->address[addr_len] = '\0';
 				}
-				peer->port = (uint16_t)atoi(colon + 1);
+				peer->port = (uint16_t)atoi(first_colon + 1);
+				peer->mqtt_port = (uint16_t)atoi(last_colon + 1);
+			}else if(first_colon){
+				/* Format: "host:raft_port" - mqtt_port defaults to 1883 */
+				size_t addr_len = (size_t)(first_colon - peer_str);
+				peer->address = mosquitto__malloc(addr_len + 1);
+				if(peer->address){
+					memcpy(peer->address, peer_str, addr_len);
+					peer->address[addr_len] = '\0';
+				}
+				peer->port = (uint16_t)atoi(first_colon + 1);
+				peer->mqtt_port = 1883; /* Default MQTT port */
 			}else{
 				peer->address = mosquitto__strdup(peer_str);
 				peer->port = config.cluster_port;
+				peer->mqtt_port = 1883;
 			}
 			peer->node_id = i + 1;
 			if(peer->node_id >= config.cluster_node_id){

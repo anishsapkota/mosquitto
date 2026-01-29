@@ -12,6 +12,7 @@ Tests the Raft-based cluster functionality:
 import time
 import sys
 import argparse
+import subprocess
 from dataclasses import dataclass
 from typing import Optional, Callable
 import paho.mqtt.client as mqtt
@@ -202,43 +203,72 @@ class ClusterTester:
             client.disconnect()
 
     def test_publish_subscribe_different_nodes(self) -> bool:
-        """Test subscribing on one node and publishing on another."""
-        subscriber = self.create_client("test-sub-diff")
-        publisher = self.create_client("test-pub-diff")
+        """Test subscribing and publishing with different clients.
+
+        In our Raft-based cluster, all clients are redirected to the leader.
+        This test verifies that multiple clients can subscribe and publish
+        with messages being delivered correctly between them.
+        """
+        # Find the leader
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Leader is {leader_name}, testing multi-client pub/sub")
+
+        self.reset_state()
+        subscriber = self.create_client("test-sub-multi")
+
+        # Create a separate publisher client
+        pub_state = {"connected": False}
+        received_messages = []
+
+        def on_pub_connect(client, userdata, flags, rc, properties=None):
+            self.log(f"Publisher connect rc={rc}")
+            if rc == 0:
+                pub_state["connected"] = True
+
+        publisher = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id="test-pub-multi",
+            protocol=mqtt.MQTTv5
+        )
+        publisher.on_connect = on_pub_connect
 
         try:
-            # Connect subscriber to node1
-            subscriber.connect(NODES["node1"]["host"], NODES["node1"]["port"])
+            # Connect subscriber to the leader
+            subscriber.connect(leader_node["host"], leader_node["port"])
             subscriber.loop_start()
             time.sleep(0.5)
 
+            if not self.connected:
+                self.log("Subscriber failed to connect to leader")
+                return False
+
             # Subscribe
-            subscriber.subscribe("test/cross-node", qos=1)
+            subscriber.subscribe("test/multi-client", qos=1)
             time.sleep(0.5)
 
-            # Connect publisher to node2
-            pub_connected = False
-            def on_pub_connect(client, userdata, flags, rc, properties=None):
-                nonlocal pub_connected
-                pub_connected = (rc == 0)
-
-            publisher.on_connect = on_pub_connect
-            publisher.connect(NODES["node2"]["host"], NODES["node2"]["port"])
+            # Connect publisher to the leader
+            publisher.connect(leader_node["host"], leader_node["port"])
             publisher.loop_start()
             time.sleep(0.5)
 
-            if not pub_connected:
-                self.log("Publisher failed to connect to node2")
-                # This might be expected if node2 redirects to leader
-                return True  # Not a failure of cluster, just redirect
+            if not pub_state["connected"]:
+                self.log("Publisher failed to connect to leader")
+                return False
 
-            # Publish from node2
-            publisher.publish("test/cross-node", b"hello from node2", qos=1)
+            self.log("Both clients connected, sending message")
+
+            # Publish
+            publisher.publish("test/multi-client", b"hello from separate client", qos=1)
             time.sleep(2)
 
             # Check if subscriber received it
-            received = any(topic == "test/cross-node" for topic, _ in self.received_messages)
-            self.log(f"Cross-node message received: {received}")
+            received = any(topic == "test/multi-client" for topic, _ in self.received_messages)
+            self.log(f"Multi-client message received: {received}")
             return received
 
         finally:
@@ -389,6 +419,211 @@ class ClusterTester:
             client.loop_stop()
             client.disconnect()
 
+    def test_leader_failover(self) -> bool:
+        """Test that cluster elects new leader when current leader fails.
+
+        This test:
+        1. Finds the current leader
+        2. Kills the leader container
+        3. Waits for new leader election
+        4. Verifies pub/sub still works
+        5. Restarts the killed container
+        """
+        # Find current leader
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found initially")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Current leader: {leader_name}")
+
+        # Map node names to container names
+        container_map = {
+            "node1": "mosquitto-node1",
+            "node2": "mosquitto-node2",
+            "node3": "mosquitto-node3"
+        }
+
+        container_name = container_map.get(leader_name)
+        if not container_name:
+            self.log(f"Unknown container for {leader_name}")
+            return False
+
+        try:
+            # Kill the leader container
+            self.log(f"Stopping leader container: {container_name}")
+            result = subprocess.run(
+                ["docker", "stop", container_name],
+                capture_output=True,
+                timeout=30
+            )
+            if result.returncode != 0:
+                self.log(f"Failed to stop container: {result.stderr.decode()}")
+                return False
+
+            # Wait for new leader election (election timeout + some buffer)
+            self.log("Waiting for new leader election (8 seconds)...")
+            time.sleep(8)
+
+            # Try to find new leader from remaining nodes
+            new_leader = None
+            for name, node in NODES.items():
+                if name == leader_name:
+                    continue  # Skip the killed leader
+
+                self.reset_state()
+                client = self.create_client(f"test-failover-{name}")
+                try:
+                    client.connect(node["host"], node["port"], keepalive=5)
+                    client.loop_start()
+                    time.sleep(1)
+
+                    if self.connected:
+                        self.log(f"{name} is now the leader")
+                        new_leader = (name, node)
+                        client.loop_stop()
+                        client.disconnect()
+                        break
+                    elif self.redirect_server:
+                        self.log(f"{name} redirects to {self.redirect_server}")
+                except Exception as e:
+                    self.log(f"{name} connection error: {e}")
+                finally:
+                    client.loop_stop()
+                    try:
+                        client.disconnect()
+                    except:
+                        pass
+
+            if not new_leader:
+                self.log("No new leader found after failover")
+                return False
+
+            # Test that pub/sub works with new leader
+            self.log(f"Testing pub/sub with new leader {new_leader[0]}")
+            self.reset_state()
+            client = self.create_client("test-failover-pubsub")
+
+            try:
+                client.connect(new_leader[1]["host"], new_leader[1]["port"])
+                client.loop_start()
+                time.sleep(0.5)
+
+                if not self.connected:
+                    self.log("Failed to connect to new leader")
+                    return False
+
+                # Subscribe and publish
+                client.subscribe("test/failover", qos=1)
+                time.sleep(0.5)
+                client.publish("test/failover", b"after failover", qos=1)
+                time.sleep(1)
+
+                received = any(topic == "test/failover" for topic, _ in self.received_messages)
+                self.log(f"Message received after failover: {received}")
+
+                if not received:
+                    return False
+
+            finally:
+                client.loop_stop()
+                client.disconnect()
+
+            return True
+
+        finally:
+            # Always restart the container
+            self.log(f"Restarting container: {container_name}")
+            subprocess.run(
+                ["docker", "start", container_name],
+                capture_output=True,
+                timeout=30
+            )
+            # Give it time to rejoin
+            time.sleep(5)
+
+    def test_follower_failure(self) -> bool:
+        """Test that cluster continues working when a follower fails."""
+        # Find current leader
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found initially")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Current leader: {leader_name}")
+
+        # Find a follower to kill
+        follower_name = None
+        for name in NODES.keys():
+            if name != leader_name:
+                follower_name = name
+                break
+
+        if not follower_name:
+            self.log("No follower found")
+            return False
+
+        container_map = {
+            "node1": "mosquitto-node1",
+            "node2": "mosquitto-node2",
+            "node3": "mosquitto-node3"
+        }
+        container_name = container_map[follower_name]
+
+        try:
+            # Kill the follower
+            self.log(f"Stopping follower: {container_name}")
+            result = subprocess.run(
+                ["docker", "stop", container_name],
+                capture_output=True,
+                timeout=30
+            )
+            if result.returncode != 0:
+                self.log(f"Failed to stop container: {result.stderr.decode()}")
+                return False
+
+            time.sleep(2)
+
+            # Leader should still work (2 out of 3 nodes for quorum)
+            self.log("Testing leader still works with 2/3 nodes")
+            self.reset_state()
+            client = self.create_client("test-follower-fail")
+
+            try:
+                client.connect(leader_node["host"], leader_node["port"])
+                client.loop_start()
+                time.sleep(0.5)
+
+                if not self.connected:
+                    self.log("Leader not accepting connections")
+                    return False
+
+                # Subscribe and publish
+                client.subscribe("test/follower-fail", qos=1)
+                time.sleep(0.5)
+                client.publish("test/follower-fail", b"2-node cluster", qos=1)
+                time.sleep(1)
+
+                received = any(topic == "test/follower-fail" for topic, _ in self.received_messages)
+                self.log(f"Message received with 2/3 nodes: {received}")
+                return received
+
+            finally:
+                client.loop_stop()
+                client.disconnect()
+
+        finally:
+            # Restart the follower
+            self.log(f"Restarting follower: {container_name}")
+            subprocess.run(
+                ["docker", "start", container_name],
+                capture_output=True,
+                timeout=30
+            )
+            time.sleep(3)
+
     def print_summary(self):
         """Print test summary."""
         print("\n" + "="*60)
@@ -413,6 +648,8 @@ def main():
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     parser.add_argument("--wait", type=int, default=5,
                         help="Seconds to wait for cluster startup")
+    parser.add_argument("--failover", action="store_true",
+                        help="Run failover tests (stops/starts containers)")
     args = parser.parse_args()
 
     print("Mosquitto Cluster Test Suite")
@@ -458,6 +695,24 @@ def main():
         tester.test_qos_levels,
         "All QoS levels working"
     )
+
+    # Run failover tests if requested
+    if args.failover:
+        print("\n" + "="*60)
+        print("FAILOVER TESTS (destructive - stops containers)")
+        print("="*60)
+
+        tester.run_test(
+            "Follower Failure",
+            tester.test_follower_failure,
+            "Cluster works with 2/3 nodes"
+        )
+
+        tester.run_test(
+            "Leader Failover",
+            tester.test_leader_failover,
+            "New leader elected after failure"
+        )
 
     # Print summary
     all_passed = tester.print_summary()

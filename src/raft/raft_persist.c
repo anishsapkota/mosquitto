@@ -324,7 +324,9 @@ int raft_persist_append_entry(uint64_t index, uint64_t term,
         return MOSQ_ERR_UNKNOWN;
     }
 
+    /* Critical: fsync to ensure durability before acknowledging */
     fflush(log_file);
+    fsync(fileno(log_file));
 
     if (last_log_index == 0) {
         first_log_index = index;

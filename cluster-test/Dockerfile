@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /mosquitto
 COPY . .
 
-RUN mkdir build && cd build && \
+RUN rm -rf build && mkdir build && cd build && \
     cmake .. \
         -DWITH_CLUSTER=ON \
         -DWITH_TLS=ON \

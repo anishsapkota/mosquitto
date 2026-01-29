@@ -32,7 +32,8 @@ struct raft_cluster;
 struct raft_peer {
     int node_id;
     char *address;
-    uint16_t port;
+    uint16_t port;          /* Raft port for cluster communication */
+    uint16_t mqtt_port;     /* MQTT listener port for client redirect */
     int sock;               /* Socket for peer communication */
     bool connected;
     uint8_t *recv_buf;      /* Receive buffer */
@@ -49,6 +50,7 @@ struct raft_cluster_config {
     bool enabled;
     int node_id;
     uint16_t cluster_port;
+    uint16_t local_mqtt_port;  /* This node's MQTT listener port for redirect */
     int election_timeout_ms;
     int heartbeat_interval_ms;
     char *data_dir;
@@ -56,13 +58,30 @@ struct raft_cluster_config {
     int peer_count;
 };
 
+/* Callback type for pending operation completion */
+typedef void (*raft_commit_callback)(struct mosquitto *context, void *user_data, int result);
+
 /* Pending operation for async completion */
 struct raft_pending_op {
     uint64_t log_index;
     struct mosquitto *context;
     void *user_data;
+    size_t user_data_len;
     int op_type;
+    raft_commit_callback callback;
     struct raft_pending_op *next;
+};
+
+/* Completion data for subscribe operations */
+struct raft_subscribe_completion {
+    uint16_t mid;              /* Message ID for SUBACK */
+    uint8_t granted_qos;       /* Granted QoS level */
+    char topic[];              /* Topic (flexible array) */
+};
+
+/* Completion data for retained message operations */
+struct raft_retain_completion {
+    uint16_t mid;              /* Message ID for PUBACK */
 };
 
 /* ============================================================
@@ -138,6 +157,19 @@ int raft_cluster_get_leader_address(char *address, size_t address_len);
  */
 int raft_cluster_get_node_id(void);
 
+/**
+ * Get the current commit index
+ * @return Current commit index
+ */
+uint64_t raft_cluster_get_commit_index(void);
+
+/**
+ * Check if an operation has been committed
+ * @param log_index The log index to check
+ * @return true if committed, false otherwise
+ */
+bool raft_cluster_is_committed(uint64_t log_index);
+
 /* ============================================================
  * Replication Operations - Subscriptions
  * ============================================================ */
@@ -153,6 +185,24 @@ int raft_cluster_get_node_id(void);
  */
 int raft_propose_subscribe(struct mosquitto *context, const char *topic,
                           uint8_t qos, uint32_t identifier, int options);
+
+/**
+ * Propose a subscription with async completion callback
+ * @param context Client context
+ * @param topic Topic filter
+ * @param qos QoS level
+ * @param identifier Subscription identifier
+ * @param options Subscription options
+ * @param callback Callback to invoke when committed
+ * @param user_data User data for callback
+ * @param user_data_len Length of user data
+ * @param log_index_out Output: log index assigned to this operation
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_subscribe_async(struct mosquitto *context, const char *topic,
+                                 uint8_t qos, uint32_t identifier, int options,
+                                 raft_commit_callback callback, void *user_data,
+                                 size_t user_data_len, uint64_t *log_index_out);
 
 /**
  * Propose an unsubscription through raft consensus
