@@ -22,6 +22,7 @@ Raft Cluster - Main cluster management implementation
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/time.h>
 
 #include "raft_cluster.h"
 #include "raft_transport.h"
@@ -65,9 +66,9 @@ struct raft_cluster {
     struct raft_peer_replication *peer_states;
     int peer_state_count;
 
-    /* Timing */
-    time_t last_heartbeat;
-    time_t election_timeout;
+    /* Timing (milliseconds) */
+    uint64_t last_heartbeat_ms;
+    uint64_t election_timeout_ms;
     int votes_received;
 
     /* Pending operations */
@@ -86,6 +87,14 @@ static struct raft_cluster *cluster = NULL;
  * Internal Helpers
  * ============================================================ */
 
+static uint64_t get_time_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
+}
+
+
 static int random_election_timeout(void)
 {
     if (!cluster) return 1000;
@@ -98,8 +107,9 @@ static int random_election_timeout(void)
 static void reset_election_timeout(void)
 {
     if (!cluster) return;
-    cluster->election_timeout = db.now_s + (random_election_timeout() / 1000);
-    cluster->last_heartbeat = db.now_s;
+    uint64_t now_ms = get_time_ms();
+    cluster->election_timeout_ms = now_ms + random_election_timeout();
+    cluster->last_heartbeat_ms = now_ms;
 }
 
 
@@ -466,8 +476,34 @@ int raft_cluster_init(struct raft_cluster_config *config)
 
     /* Copy configuration */
     cluster->config = *config;
+    cluster->config.peers = NULL; /* Will deep copy below */
     if (config->data_dir) {
         cluster->config.data_dir = mosquitto__strdup(config->data_dir);
+    }
+
+    /* Deep copy peer list */
+    struct raft_peer *src_peer = config->peers;
+    struct raft_peer *peer_tail = NULL;
+    while (src_peer) {
+        struct raft_peer *new_peer = mosquitto__calloc(1, sizeof(struct raft_peer));
+        if (!new_peer) {
+            raft_cluster_cleanup();
+            return MOSQ_ERR_NOMEM;
+        }
+        new_peer->node_id = src_peer->node_id;
+        new_peer->address = mosquitto__strdup(src_peer->address);
+        new_peer->port = src_peer->port;
+        new_peer->sock = -1;
+        new_peer->next = NULL;
+
+        if (!cluster->config.peers) {
+            cluster->config.peers = new_peer;
+            peer_tail = new_peer;
+        } else {
+            peer_tail->next = new_peer;
+            peer_tail = new_peer;
+        }
+        src_peer = src_peer->next;
     }
 
     /* Initialize persistence */
@@ -558,6 +594,15 @@ void raft_cluster_cleanup(void)
     mosquitto__free(cluster->config.data_dir);
     mosquitto__free(cluster->peer_states);
 
+    /* Free peer list */
+    struct raft_peer *peer = cluster->config.peers;
+    while (peer) {
+        struct raft_peer *next = peer->next;
+        mosquitto__free(peer->address);
+        mosquitto__free(peer);
+        peer = next;
+    }
+
     /* Free pending ops */
     struct raft_pending_op *op = cluster->pending_ops;
     while (op) {
@@ -613,6 +658,8 @@ void raft_cluster_stop(void)
 
 void raft_cluster_tick(void)
 {
+    uint64_t now_ms;
+
     if (!cluster || !cluster->running) return;
 
     /* Process transport events */
@@ -622,9 +669,11 @@ void raft_cluster_tick(void)
     apply_committed_entries();
 
     /* Check timeouts */
+    now_ms = get_time_ms();
+
     if (cluster->state == RAFT_STATE_LEADER) {
         /* Send heartbeats */
-        if (db.now_s >= cluster->last_heartbeat + (cluster->config.heartbeat_interval_ms / 1000)) {
+        if (now_ms >= cluster->last_heartbeat_ms + cluster->config.heartbeat_interval_ms) {
             for (int i = 0; i < cluster->peer_state_count; i++) {
                 raft_transport_send_append_entries(
                     cluster->peer_states[i].node_id,
@@ -635,11 +684,11 @@ void raft_cluster_tick(void)
                     NULL, 0
                 );
             }
-            cluster->last_heartbeat = db.now_s;
+            cluster->last_heartbeat_ms = now_ms;
         }
     } else {
         /* Check election timeout */
-        if (db.now_s >= cluster->election_timeout) {
+        if (now_ms >= cluster->election_timeout_ms) {
             become_candidate();
         }
     }

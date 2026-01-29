@@ -1,0 +1,77 @@
+version: '3.8'
+
+services:
+  node1:
+    build:
+      context: ..
+      dockerfile: cluster-test/Dockerfile
+    container_name: mosquitto-node1
+    hostname: node1
+    volumes:
+      - ./conf/node1.conf:/etc/mosquitto/mosquitto.conf:ro
+      - node1-data:/var/lib/mosquitto
+    ports:
+      - "1883:1883"
+      - "1884:1884"
+    networks:
+      mosquitto-cluster:
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -an | grep 1883 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  node2:
+    build:
+      context: ..
+      dockerfile: cluster-test/Dockerfile
+    container_name: mosquitto-node2
+    hostname: node2
+    volumes:
+      - ./conf/node2.conf:/etc/mosquitto/mosquitto.conf:ro
+      - node2-data:/var/lib/mosquitto
+    ports:
+      - "1893:1883"
+      - "1894:1884"
+    networks:
+      mosquitto-cluster:
+        ipv4_address: 172.28.0.11
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -an | grep 1883 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  node3:
+    build:
+      context: ..
+      dockerfile: cluster-test/Dockerfile
+    container_name: mosquitto-node3
+    hostname: node3
+    volumes:
+      - ./conf/node3.conf:/etc/mosquitto/mosquitto.conf:ro
+      - node3-data:/var/lib/mosquitto
+    ports:
+      - "1903:1883"
+      - "1904:1884"
+    networks:
+      mosquitto-cluster:
+        ipv4_address: 172.28.0.12
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -an | grep 1883 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+networks:
+  mosquitto-cluster:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

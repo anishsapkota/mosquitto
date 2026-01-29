@@ -212,14 +212,16 @@ int handle__subscribe(struct mosquitto *context)
 					}
 					allowed = false;
 				}else{
-					/* Leader - propose through raft for replication */
-					rc2 = raft_propose_subscribe(context, sub, qos,
-						subscription_identifier, subscription_options);
+					/* Leader - add locally AND propose through raft for replication */
+					rc2 = sub__add(context, sub, qos, subscription_identifier, subscription_options);
 					if(rc2 > 0 && rc2 != MOSQ_ERR_SUB_EXISTS){
 						mosquitto__free(sub);
 						mosquitto__free(payload);
 						return rc2;
 					}
+					/* Propose to raft for replication to followers (fire and forget) */
+					raft_propose_subscribe(context, sub, qos,
+						subscription_identifier, subscription_options);
 				}
 			}else{
 				rc2 = sub__add(context, sub, qos, subscription_identifier, subscription_options);
@@ -237,9 +239,6 @@ int handle__subscribe(struct mosquitto *context)
 				return rc2;
 			}
 #endif
-#ifdef WITH_CLUSTER
-			if(!db.cluster_enabled){
-#endif
 			if(context->protocol == mosq_p_mqtt311 || context->protocol == mosq_p_mqtt31){
 				if(rc2 == MOSQ_ERR_SUCCESS || rc2 == MOSQ_ERR_SUB_EXISTS){
 					if(retain__queue(context, sub, qos, 0)) rc = 1;
@@ -251,10 +250,6 @@ int handle__subscribe(struct mosquitto *context)
 					if(retain__queue(context, sub, qos, subscription_identifier)) rc = 1;
 				}
 			}
-#ifdef WITH_CLUSTER
-			}
-			/* In cluster mode, retained messages are handled after raft commit */
-#endif
 			log__printf(NULL, MOSQ_LOG_SUBSCRIBE, "%s %d %s", context->id, qos, sub);
 		}
 		mosquitto__free(sub);

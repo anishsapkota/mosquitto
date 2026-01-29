@@ -25,6 +25,7 @@ Raft Transport - TCP transport implementation for inter-node communication
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -811,6 +812,10 @@ int raft_transport_handle_accept(void)
 
 void raft_transport_process(void)
 {
+    struct pollfd fds[MAX_PEERS + 1];
+    int nfds = 0;
+    int peer_fd_map[MAX_PEERS + 1]; /* Map from pollfd index to peer index */
+
     if (!transport_running) return;
 
     /* Retry connections to disconnected peers */
@@ -819,6 +824,71 @@ void raft_transport_process(void)
             /* Only connect to peers with higher node ID */
             if (peers[i].node_id > local_node_id) {
                 connect_to_peer(&peers[i]);
+            }
+        }
+    }
+
+    /* Build pollfd array */
+    /* Add listener socket */
+    if (listener_sock >= 0) {
+        fds[nfds].fd = listener_sock;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        peer_fd_map[nfds] = -1; /* -1 means listener */
+        nfds++;
+    }
+
+    /* Add peer sockets */
+    for (int i = 0; i < peer_count; i++) {
+        if (peers[i].sock >= 0) {
+            fds[nfds].fd = peers[i].sock;
+            fds[nfds].events = POLLIN;
+            if (peers[i].state == RAFT_PEER_CONNECTING ||
+                peers[i].send_buf_len > peers[i].send_buf_sent) {
+                fds[nfds].events |= POLLOUT;
+            }
+            fds[nfds].revents = 0;
+            peer_fd_map[nfds] = i;
+            nfds++;
+        }
+    }
+
+    if (nfds == 0) return;
+
+    /* Poll with 0 timeout (non-blocking) */
+    int ready = poll(fds, nfds, 0);
+    if (ready <= 0) return;
+
+    /* Process events */
+    for (int i = 0; i < nfds; i++) {
+        if (fds[i].revents == 0) continue;
+
+        if (peer_fd_map[i] == -1) {
+            /* Listener socket */
+            if (fds[i].revents & POLLIN) {
+                raft_transport_handle_accept();
+            }
+        } else {
+            /* Peer socket */
+            int peer_idx = peer_fd_map[i];
+
+            if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                /* Socket error, disconnect */
+                log__printf(NULL, MOSQ_LOG_WARNING, "Raft: Peer %d socket error",
+                            peers[peer_idx].node_id);
+                close(peers[peer_idx].sock);
+                peers[peer_idx].sock = -1;
+                peers[peer_idx].state = RAFT_PEER_DISCONNECTED;
+                peers[peer_idx].recv_buf_used = 0;
+                continue;
+            }
+
+            if (fds[i].revents & POLLOUT) {
+                raft_transport_handle_write(fds[i].fd);
+            }
+
+            if (fds[i].revents & POLLIN) {
+                raft_transport_handle_read(fds[i].fd);
             }
         }
     }

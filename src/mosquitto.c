@@ -674,6 +674,16 @@ int main(int argc, char *argv[])
 	sd_notify(0, "READY=1");
 #endif
 
+#ifdef WITH_CLUSTER
+	if(db.cluster_enabled){
+		rc = raft_cluster_start();
+		if(rc != MOSQ_ERR_SUCCESS){
+			log__printf(NULL, MOSQ_LOG_ERR, "Error: Failed to start raft cluster.");
+			return rc;
+		}
+	}
+#endif
+
 	run = 1;
 	rc = mosquitto_main_loop(listensock, listensock_count);
 

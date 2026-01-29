@@ -57,6 +57,9 @@ Contributors:
 #include "memory_mosq.h"
 #include "mqtt_protocol.h"
 #include "util_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 #include "utlist.h"
 
@@ -697,8 +700,25 @@ int sub__messages_queue(const char *source_id, const char *topic, uint8_t qos, i
 	}
 
 	if(retain){
+#ifdef WITH_CLUSTER
+		if(db.cluster_enabled){
+			/* In cluster mode, store locally and replicate via raft */
+			rc2 = retain__store(topic, *stored, split_topics);
+			if(rc2) rc = rc2;
+			/* Propose to raft for replication to followers */
+			if((*stored)->payloadlen > 0){
+				raft_propose_retain_store(topic, *stored);
+			}else{
+				raft_propose_retain_clear(topic);
+			}
+		}else{
+			rc2 = retain__store(topic, *stored, split_topics);
+			if(rc2) rc = rc2;
+		}
+#else
 		rc2 = retain__store(topic, *stored, split_topics);
 		if(rc2) rc = rc2;
+#endif
 	}
 
 end:
