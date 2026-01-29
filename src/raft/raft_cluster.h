@@ -1,0 +1,261 @@
+/*
+Copyright (c) 2024 Eclipse Mosquitto Contributors
+
+All rights reserved. This program and the accompanying materials
+are made available under the terms of the Eclipse Public License 2.0
+and Eclipse Distribution License v1.0 which accompany this distribution.
+
+The Eclipse Public License is available at
+   https://www.eclipse.org/legal/epl-2.0/
+and the Eclipse Distribution License is available at
+  http://www.eclipse.org/org/documents/edl-v10.php.
+
+SPDX-License-Identifier: EPL-2.0 OR BSD-3-Clause
+
+Raft Cluster - Main cluster management interface for Mosquitto
+*/
+
+#ifndef RAFT_CLUSTER_H
+#define RAFT_CLUSTER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef WITH_CLUSTER
+
+/* Forward declarations */
+struct mosquitto;
+struct mosquitto_msg_store;
+struct raft_cluster;
+
+/* Cluster peer information */
+struct raft_peer {
+    int node_id;
+    char *address;
+    uint16_t port;
+    int sock;               /* Socket for peer communication */
+    bool connected;
+    uint8_t *recv_buf;      /* Receive buffer */
+    size_t recv_buf_len;
+    size_t recv_buf_used;
+    uint8_t *send_buf;      /* Send buffer */
+    size_t send_buf_len;
+    size_t send_buf_used;
+    struct raft_peer *next;
+};
+
+/* Cluster configuration */
+struct raft_cluster_config {
+    bool enabled;
+    int node_id;
+    uint16_t cluster_port;
+    int election_timeout_ms;
+    int heartbeat_interval_ms;
+    char *data_dir;
+    struct raft_peer *peers;
+    int peer_count;
+};
+
+/* Pending operation for async completion */
+struct raft_pending_op {
+    uint64_t log_index;
+    struct mosquitto *context;
+    void *user_data;
+    int op_type;
+    struct raft_pending_op *next;
+};
+
+/* ============================================================
+ * Cluster Initialization and Cleanup
+ * ============================================================ */
+
+/**
+ * Initialize the raft cluster subsystem
+ * @param config Cluster configuration
+ * @return MOSQ_ERR_SUCCESS on success, error code otherwise
+ */
+int raft_cluster_init(struct raft_cluster_config *config);
+
+/**
+ * Cleanup and shutdown the raft cluster subsystem
+ */
+void raft_cluster_cleanup(void);
+
+/**
+ * Start the raft cluster (begin leader election, connect to peers)
+ * @return MOSQ_ERR_SUCCESS on success, error code otherwise
+ */
+int raft_cluster_start(void);
+
+/**
+ * Stop the raft cluster gracefully
+ */
+void raft_cluster_stop(void);
+
+/* ============================================================
+ * Periodic Processing
+ * ============================================================ */
+
+/**
+ * Process raft cluster events - called from main loop
+ * Handles timeouts, heartbeats, and state machine ticks
+ */
+void raft_cluster_tick(void);
+
+/* ============================================================
+ * Leadership and State Queries
+ * ============================================================ */
+
+/**
+ * Check if this node is the cluster leader
+ * @return true if this node is leader, false otherwise
+ */
+bool raft_cluster_is_leader(void);
+
+/**
+ * Check if the cluster is enabled
+ * @return true if cluster mode is enabled
+ */
+bool raft_cluster_is_enabled(void);
+
+/**
+ * Get the current leader's node ID
+ * @return Leader node ID, or -1 if no leader
+ */
+int raft_cluster_get_leader_id(void);
+
+/**
+ * Get the current leader's address for client redirect
+ * @param address Buffer to store the address string
+ * @param address_len Size of the address buffer
+ * @return MOSQ_ERR_SUCCESS on success, error code otherwise
+ */
+int raft_cluster_get_leader_address(char *address, size_t address_len);
+
+/**
+ * Get this node's ID
+ * @return This node's ID
+ */
+int raft_cluster_get_node_id(void);
+
+/* ============================================================
+ * Replication Operations - Subscriptions
+ * ============================================================ */
+
+/**
+ * Propose a subscription through raft consensus
+ * @param context Client context
+ * @param topic Topic filter
+ * @param qos QoS level
+ * @param identifier Subscription identifier
+ * @param options Subscription options
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_subscribe(struct mosquitto *context, const char *topic,
+                          uint8_t qos, uint32_t identifier, int options);
+
+/**
+ * Propose an unsubscription through raft consensus
+ * @param context Client context
+ * @param topic Topic filter
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_unsubscribe(struct mosquitto *context, const char *topic);
+
+/* ============================================================
+ * Replication Operations - Retained Messages
+ * ============================================================ */
+
+/**
+ * Propose storing a retained message through raft consensus
+ * @param topic Topic name
+ * @param stored Message store entry
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_retain_store(const char *topic, struct mosquitto_msg_store *stored);
+
+/**
+ * Propose clearing a retained message through raft consensus
+ * @param topic Topic name
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_retain_clear(const char *topic);
+
+/* ============================================================
+ * Replication Operations - Sessions
+ * ============================================================ */
+
+/**
+ * Propose a client connect (session creation/resume) through raft
+ * @param context Client context
+ * @param clean_start Whether this is a clean start
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_client_connect(struct mosquitto *context, bool clean_start);
+
+/**
+ * Propose a client disconnect through raft
+ * @param context Client context
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_client_disconnect(struct mosquitto *context);
+
+/**
+ * Propose session deletion through raft
+ * @param client_id Client ID
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_session_delete(const char *client_id);
+
+/* ============================================================
+ * Replication Operations - Message Queue
+ * ============================================================ */
+
+/**
+ * Propose queuing a message for an offline client through raft
+ * @param client_id Target client ID
+ * @param stored Message store entry
+ * @param qos QoS level
+ * @param retain Retain flag
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_msg_queue(const char *client_id, struct mosquitto_msg_store *stored,
+                          uint8_t qos, bool retain);
+
+/**
+ * Propose message acknowledgment through raft
+ * @param client_id Client ID
+ * @param mid Message ID
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_msg_ack(const char *client_id, uint16_t mid);
+
+/* ============================================================
+ * Network Socket Management
+ * ============================================================ */
+
+/**
+ * Get the cluster listener socket for epoll/poll registration
+ * @return Listener socket fd, or -1 if not listening
+ */
+int raft_cluster_get_listener_sock(void);
+
+/**
+ * Get array of peer sockets for epoll/poll registration
+ * @param socks Array to fill with socket fds
+ * @param max_socks Maximum number of sockets to return
+ * @return Number of sockets returned
+ */
+int raft_cluster_get_peer_socks(int *socks, int max_socks);
+
+/**
+ * Handle network event on a raft socket
+ * @param sock Socket that has an event
+ * @param events Event flags (POLLIN, POLLOUT, etc.)
+ * @return MOSQ_ERR_SUCCESS on success, error otherwise
+ */
+int raft_cluster_handle_socket_event(int sock, uint32_t events);
+
+#endif /* WITH_CLUSTER */
+
+#endif /* RAFT_CLUSTER_H */

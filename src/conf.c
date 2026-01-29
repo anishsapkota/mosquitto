@@ -155,6 +155,13 @@ static void config__init_reload(struct mosquitto__config *config)
 
 	config->autosave_interval = 1800;
 	config->autosave_on_changes = false;
+#ifdef WITH_CLUSTER
+	config->cluster_enabled = false;
+	config->cluster_node_id = 0;
+	config->cluster_port = 1884;
+	config->cluster_election_timeout = 1000;
+	config->cluster_heartbeat_interval = 100;
+#endif
 	mosquitto__free(config->clientid_prefixes);
 	config->connection_messages = true;
 	config->clientid_prefixes = NULL;
@@ -354,6 +361,17 @@ void config__cleanup(struct mosquitto__config *config)
 		mosquitto__free(config->log_file);
 		config->log_file = NULL;
 	}
+#ifdef WITH_CLUSTER
+	if(config->cluster_peers){
+		for(i=0; i<config->cluster_peer_count; i++){
+			mosquitto__free(config->cluster_peers[i]);
+		}
+		mosquitto__free(config->cluster_peers);
+		config->cluster_peers = NULL;
+	}
+	mosquitto__free(config->cluster_data_dir);
+	config->cluster_data_dir = NULL;
+#endif
 }
 
 static void print_version(void)
@@ -2211,6 +2229,82 @@ static int config__read_file_core(struct mosquitto__config *config, bool reload,
 					config->websockets_headers_size = (uint16_t)tmp_int;
 #else
 					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Websockets support not available.");
+#endif
+				}else if(!strcmp(token, "cluster")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_bool(&token, "cluster", &config->cluster_enabled, saveptr)) return MOSQ_ERR_INVAL;
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_node_id")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_int(&token, "cluster_node_id", &config->cluster_node_id, saveptr)) return MOSQ_ERR_INVAL;
+					if(config->cluster_node_id < 1){
+						log__printf(NULL, MOSQ_LOG_ERR, "Error: cluster_node_id must be at least 1.");
+						return MOSQ_ERR_INVAL;
+					}
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_port")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_int(&token, "cluster_port", &tmp_int, saveptr)) return MOSQ_ERR_INVAL;
+					if(tmp_int < 1 || tmp_int > UINT16_MAX){
+						log__printf(NULL, MOSQ_LOG_ERR, "Error: Invalid cluster_port value (%d).", tmp_int);
+						return MOSQ_ERR_INVAL;
+					}
+					config->cluster_port = (uint16_t)tmp_int;
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_peer")){
+#ifdef WITH_CLUSTER
+					token = strtok_r(NULL, " ", &saveptr);
+					if(token){
+						char **new_peers = mosquitto__realloc(config->cluster_peers, sizeof(char *)*(size_t)(config->cluster_peer_count+1));
+						if(!new_peers){
+							log__printf(NULL, MOSQ_LOG_ERR, "Error: Out of memory.");
+							return MOSQ_ERR_NOMEM;
+						}
+						config->cluster_peers = new_peers;
+						config->cluster_peers[config->cluster_peer_count] = mosquitto__strdup(token);
+						if(!config->cluster_peers[config->cluster_peer_count]){
+							log__printf(NULL, MOSQ_LOG_ERR, "Error: Out of memory.");
+							return MOSQ_ERR_NOMEM;
+						}
+						config->cluster_peer_count++;
+					}else{
+						log__printf(NULL, MOSQ_LOG_ERR, "Error: Empty cluster_peer value in configuration.");
+						return MOSQ_ERR_INVAL;
+					}
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_election_timeout")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_int(&token, "cluster_election_timeout", &config->cluster_election_timeout, saveptr)) return MOSQ_ERR_INVAL;
+					if(config->cluster_election_timeout < 100){
+						log__printf(NULL, MOSQ_LOG_ERR, "Error: cluster_election_timeout must be at least 100ms.");
+						return MOSQ_ERR_INVAL;
+					}
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_heartbeat_interval")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_int(&token, "cluster_heartbeat_interval", &config->cluster_heartbeat_interval, saveptr)) return MOSQ_ERR_INVAL;
+					if(config->cluster_heartbeat_interval < 10){
+						log__printf(NULL, MOSQ_LOG_ERR, "Error: cluster_heartbeat_interval must be at least 10ms.");
+						return MOSQ_ERR_INVAL;
+					}
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
+#endif
+				}else if(!strcmp(token, "cluster_data_dir")){
+#ifdef WITH_CLUSTER
+					if(conf__parse_string(&token, "cluster_data_dir", &config->cluster_data_dir, saveptr)) return MOSQ_ERR_INVAL;
+#else
+					log__printf(NULL, MOSQ_LOG_WARNING, "Warning: Cluster support not available.");
 #endif
 				}else{
 					log__printf(NULL, MOSQ_LOG_ERR, "Error: Unknown configuration variable \"%s\".", token);

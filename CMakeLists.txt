@@ -87,6 +87,12 @@ if (WITH_DLT)
 	add_definitions("-DWITH_DLT")
 endif (WITH_DLT)
 
+option(WITH_CLUSTER "Include Raft-based cluster support?" OFF)
+message(STATUS "WITH_CLUSTER = ${WITH_CLUSTER}")
+if (WITH_CLUSTER)
+	add_definitions("-DWITH_CLUSTER")
+endif (WITH_CLUSTER)
+
 option(WITH_CJSON "Build with cJSON support (required for dynamic security plugin and useful for mosquitto_sub)?" ON)
 if (WITH_CJSON)
     FIND_PACKAGE(cJSON)

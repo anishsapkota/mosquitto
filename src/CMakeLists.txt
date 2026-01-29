@@ -150,6 +150,15 @@ if (WITH_CONTROL)
 	add_definitions("-DWITH_CONTROL")
 endif (WITH_CONTROL)
 
+if (WITH_CLUSTER)
+	set (MOSQ_SRCS ${MOSQ_SRCS}
+		raft/raft_cluster.c raft/raft_cluster.h
+		raft/raft_log.c raft/raft_log.h
+		raft/raft_persist.c raft/raft_persist.h
+		raft/raft_state_machine.c raft/raft_state_machine.h
+		raft/raft_transport.c raft/raft_transport.h)
+endif (WITH_CLUSTER)
+
 
 if (WIN32 OR CYGWIN)
 	set (MOSQ_SRCS ${MOSQ_SRCS} service.c)

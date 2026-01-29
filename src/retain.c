@@ -351,3 +351,131 @@ void retain__expire(void)
 		next_expire_check = db.now_s + db.config->retain_expiry_interval;
 	}
 }
+
+
+#ifdef WITH_CLUSTER
+/* Store a retained message as part of raft replication.
+ * This is called when applying a committed raft entry.
+ * Creates a message store from the provided data and stores it.
+ */
+int retain__store_replicated(const char *topic, const char *source_id,
+	const void *payload, uint32_t payloadlen, uint8_t qos,
+	time_t message_expiry_time)
+{
+	struct mosquitto_msg_store *stored;
+	char *local_topic = NULL;
+	char **split_topics = NULL;
+	int rc;
+
+	if(!topic){
+		return MOSQ_ERR_INVAL;
+	}
+
+	/* Create the message store */
+	stored = mosquitto__calloc(1, sizeof(struct mosquitto_msg_store));
+	if(!stored){
+		return MOSQ_ERR_NOMEM;
+	}
+
+	stored->topic = mosquitto__strdup(topic);
+	if(!stored->topic){
+		mosquitto__free(stored);
+		return MOSQ_ERR_NOMEM;
+	}
+
+	if(source_id){
+		stored->source_id = mosquitto__strdup(source_id);
+	}
+
+	stored->qos = qos;
+	stored->retain = true;
+	stored->message_expiry_time = message_expiry_time;
+	stored->origin = mosq_mo_broker;
+
+	if(payloadlen > 0 && payload){
+		stored->payloadlen = payloadlen;
+		stored->payload = mosquitto__malloc(payloadlen);
+		if(!stored->payload){
+			mosquitto__free(stored->topic);
+			mosquitto__free(stored->source_id);
+			mosquitto__free(stored);
+			return MOSQ_ERR_NOMEM;
+		}
+		memcpy(stored->payload, payload, payloadlen);
+	}else{
+		stored->payloadlen = 0;
+		stored->payload = NULL;
+	}
+
+	/* Tokenize topic for retain__store */
+	rc = sub__topic_tokenise(topic, &local_topic, &split_topics, NULL);
+	if(rc){
+		db__msg_store_free(stored);
+		return rc;
+	}
+
+	/* Store in database first */
+	db__msg_store_add(stored);
+
+	/* Store as retained */
+	rc = retain__store(topic, stored, split_topics);
+
+	mosquitto__free(local_topic);
+	mosquitto__free(split_topics);
+
+	/* Decrement ref count since retain__store increments it if it keeps the message */
+	db__msg_store_ref_dec(&stored);
+
+	return rc;
+}
+
+
+/* Clear a retained message as part of raft replication.
+ * This is called when applying a committed raft entry with empty payload.
+ */
+int retain__clear_replicated(const char *topic)
+{
+	struct mosquitto_msg_store *stored;
+	char *local_topic = NULL;
+	char **split_topics = NULL;
+	int rc;
+
+	if(!topic){
+		return MOSQ_ERR_INVAL;
+	}
+
+	/* Create an empty message store to clear the retained message */
+	stored = mosquitto__calloc(1, sizeof(struct mosquitto_msg_store));
+	if(!stored){
+		return MOSQ_ERR_NOMEM;
+	}
+
+	stored->topic = mosquitto__strdup(topic);
+	if(!stored->topic){
+		mosquitto__free(stored);
+		return MOSQ_ERR_NOMEM;
+	}
+
+	stored->payloadlen = 0;
+	stored->payload = NULL;
+	stored->retain = true;
+
+	/* Tokenize topic for retain__store */
+	rc = sub__topic_tokenise(topic, &local_topic, &split_topics, NULL);
+	if(rc){
+		mosquitto__free(stored->topic);
+		mosquitto__free(stored);
+		return rc;
+	}
+
+	/* Calling retain__store with empty payload clears the retained message */
+	rc = retain__store(topic, stored, split_topics);
+
+	mosquitto__free(local_topic);
+	mosquitto__free(split_topics);
+	mosquitto__free(stored->topic);
+	mosquitto__free(stored);
+
+	return rc;
+}
+#endif

@@ -54,6 +54,9 @@ Contributors:
 #include "memory_mosq.h"
 #include "misc_mosq.h"
 #include "util_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 struct mosquitto_db db;
 
@@ -572,6 +575,89 @@ int main(int argc, char *argv[])
 	sys_tree__init();
 #endif
 
+#ifdef WITH_CLUSTER
+	if(config.cluster_enabled){
+		struct raft_cluster_config cluster_config;
+		struct raft_peer *peer_list = NULL, *peer_tail = NULL;
+
+		memset(&cluster_config, 0, sizeof(cluster_config));
+		cluster_config.enabled = true;
+		cluster_config.node_id = config.cluster_node_id;
+		cluster_config.cluster_port = config.cluster_port;
+		cluster_config.election_timeout_ms = config.cluster_election_timeout;
+		cluster_config.heartbeat_interval_ms = config.cluster_heartbeat_interval;
+		cluster_config.data_dir = config.cluster_data_dir;
+
+		/* Parse peer strings (format: "host:port") into linked list */
+		for(int i = 0; i < config.cluster_peer_count; i++){
+			struct raft_peer *peer = mosquitto__calloc(1, sizeof(struct raft_peer));
+			if(!peer){
+				log__printf(NULL, MOSQ_LOG_ERR, "Error: Out of memory.");
+				/* Free already allocated peers */
+				while(peer_list){
+					struct raft_peer *next = peer_list->next;
+					mosquitto__free(peer_list->address);
+					mosquitto__free(peer_list);
+					peer_list = next;
+				}
+				return MOSQ_ERR_NOMEM;
+			}
+
+			/* Parse "host:port" */
+			char *peer_str = config.cluster_peers[i];
+			char *colon = strrchr(peer_str, ':');
+			if(colon){
+				size_t addr_len = (size_t)(colon - peer_str);
+				peer->address = mosquitto__malloc(addr_len + 1);
+				if(peer->address){
+					memcpy(peer->address, peer_str, addr_len);
+					peer->address[addr_len] = '\0';
+				}
+				peer->port = (uint16_t)atoi(colon + 1);
+			}else{
+				peer->address = mosquitto__strdup(peer_str);
+				peer->port = config.cluster_port;
+			}
+			peer->node_id = i + 1;
+			if(peer->node_id >= config.cluster_node_id){
+				peer->node_id++; /* Skip own node_id */
+			}
+			peer->sock = -1;
+			peer->next = NULL;
+
+			/* Add to linked list */
+			if(!peer_list){
+				peer_list = peer;
+				peer_tail = peer;
+			}else{
+				peer_tail->next = peer;
+				peer_tail = peer;
+			}
+		}
+
+		cluster_config.peers = peer_list;
+		cluster_config.peer_count = config.cluster_peer_count;
+
+		rc = raft_cluster_init(&cluster_config);
+
+		/* Free peer list (init should have copied what it needs) */
+		while(peer_list){
+			struct raft_peer *next = peer_list->next;
+			mosquitto__free(peer_list->address);
+			mosquitto__free(peer_list);
+			peer_list = next;
+		}
+
+		if(rc != MOSQ_ERR_SUCCESS){
+			log__printf(NULL, MOSQ_LOG_ERR, "Error: Failed to initialize raft cluster.");
+			return rc;
+		}
+		db.cluster_enabled = true;
+		log__printf(NULL, MOSQ_LOG_INFO, "Cluster mode enabled: node_id=%d, port=%d",
+			config.cluster_node_id, config.cluster_port);
+	}
+#endif
+
 	if(listeners__start()) return 1;
 
 	rc = mux__init(listensock, listensock_count);
@@ -629,6 +715,13 @@ int main(int argc, char *argv[])
 #endif
 	context__free_disused();
 	keepalive__cleanup();
+
+#ifdef WITH_CLUSTER
+	if(db.cluster_enabled){
+		raft_cluster_cleanup();
+		db.cluster_enabled = false;
+	}
+#endif
 
 	db__close();
 

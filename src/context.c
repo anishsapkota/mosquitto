@@ -28,6 +28,9 @@ Contributors:
 #include "time_mosq.h"
 #include "util_mosq.h"
 #include "will_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 #include "uthash.h"
 
@@ -219,6 +222,14 @@ void context__disconnect(struct mosquitto *context)
 		return;
 	}
 
+#ifdef WITH_CLUSTER
+	/* Replicate client disconnect to cluster for persistent sessions */
+	if(db.cluster_enabled && raft_cluster_is_leader()
+			&& context->id && context->session_expiry_interval > 0){
+		raft_propose_client_disconnect(context);
+	}
+#endif
+
 	plugin__handle_disconnect(context, -1);
 
 	context__send_will(context);
@@ -296,6 +307,12 @@ void context__add_to_by_id(struct mosquitto *context)
 	if(context->in_by_id == false){
 		context->in_by_id = true;
 		HASH_ADD_KEYPTR(hh_id, db.contexts_by_id, context->id, strlen(context->id), context);
+#ifdef WITH_CLUSTER
+		/* Replicate session creation to cluster for persistent sessions */
+		if(db.cluster_enabled && raft_cluster_is_leader() && !context->clean_start){
+			raft_propose_client_connect(context, context->clean_start);
+		}
+#endif
 	}
 }
 
@@ -308,6 +325,12 @@ void context__remove_from_by_id(struct mosquitto *context)
 		HASH_FIND(hh_id, db.contexts_by_id, context->id, strlen(context->id), context_found);
 		if(context_found){
 			HASH_DELETE(hh_id, db.contexts_by_id, context_found);
+#ifdef WITH_CLUSTER
+			/* Replicate session deletion to cluster */
+			if(db.cluster_enabled && raft_cluster_is_leader()){
+				raft_propose_session_delete(context->id);
+			}
+#endif
 		}
 		context->in_by_id = false;
 	}

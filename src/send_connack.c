@@ -25,6 +25,40 @@ Contributors:
 #include "property_mosq.h"
 #include "util_mosq.h"
 
+#ifdef WITH_CLUSTER
+/* Send CONNACK with Server Reference to redirect MQTT5 clients to the leader */
+int send__connack_server_reference(struct mosquitto *context, const char *server_reference)
+{
+	mosquitto_property *props = NULL;
+	int rc;
+
+	if(context->protocol != mosq_p_mqtt5){
+		/* MQTT 3.1.1 clients cannot be redirected via protocol */
+		log__printf(NULL, MOSQ_LOG_NOTICE,
+			"Client %s using MQTT %s cannot be redirected to leader %s - disconnecting",
+			context->id ? context->id : "unknown",
+			context->protocol == mosq_p_mqtt311 ? "3.1.1" : "3.1",
+			server_reference);
+		return send__connack(context, 0, CONNACK_REFUSED_NOT_AUTHORIZED, NULL);
+	}
+
+	/* Add server reference property */
+	rc = mosquitto_property_add_string(&props, MQTT_PROP_SERVER_REFERENCE, server_reference);
+	if(rc){
+		return rc;
+	}
+
+	log__printf(NULL, MOSQ_LOG_INFO,
+		"Redirecting client %s to cluster leader at %s",
+		context->id ? context->id : "unknown", server_reference);
+
+	rc = send__connack(context, 0, MQTT_RC_USE_ANOTHER_SERVER, props);
+	mosquitto_property_free_all(&props);
+	return rc;
+}
+#endif
+
+
 int send__connack(struct mosquitto *context, uint8_t ack, uint8_t reason_code, const mosquitto_property *properties)
 {
 	struct mosquitto__packet *packet = NULL;

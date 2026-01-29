@@ -33,6 +33,9 @@ Contributors:
 #include "tls_mosq.h"
 #include "util_mosq.h"
 #include "will_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 #ifdef WITH_WEBSOCKETS
 #  include <libwebsockets.h>
@@ -116,6 +119,28 @@ int connect__on_authorised(struct mosquitto *context, void *auth_data_out, uint1
 	int rc;
 	int in_quota, out_quota;
 	uint16_t in_maximum, out_maximum;
+
+#ifdef WITH_CLUSTER
+	/* In cluster mode, redirect clients to the leader */
+	if(db.cluster_enabled && !raft_cluster_is_leader()){
+		char leader_addr[256];
+		if(raft_cluster_get_leader_address(leader_addr, sizeof(leader_addr)) == MOSQ_ERR_SUCCESS
+				&& leader_addr[0] != '\0'){
+			rc = send__connack_server_reference(context, leader_addr);
+			/* Mark for disconnect after sending connack */
+			if(rc == MOSQ_ERR_SUCCESS){
+				do_disconnect(context, MOSQ_ERR_SUCCESS);
+			}
+			return rc;
+		}else{
+			/* No leader known yet, reject connection */
+			log__printf(NULL, MOSQ_LOG_WARNING,
+				"Rejecting client %s: cluster has no leader yet",
+				context->id ? context->id : "unknown");
+			return send__connack(context, 0, MQTT_RC_SERVER_UNAVAILABLE, NULL);
+		}
+	}
+#endif
 
 	/* Find if this client already has an entry. This must be done *after* any security checks. */
 	HASH_FIND(hh_id, db.contexts_by_id, context->id, strlen(context->id), found_context);

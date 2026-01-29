@@ -26,6 +26,9 @@ Contributors:
 #include "mqtt_protocol.h"
 #include "packet_mosq.h"
 #include "property_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 
 
@@ -196,12 +199,47 @@ int handle__subscribe(struct mosquitto *context)
 		}
 
 		if(allowed){
+#ifdef WITH_CLUSTER
+			if(db.cluster_enabled){
+				if(!raft_cluster_is_leader()){
+					/* Not the leader - client should connect to leader */
+					log__printf(NULL, MOSQ_LOG_WARNING,
+						"Subscription rejected: not cluster leader. Client should connect to leader.");
+					if(context->protocol == mosq_p_mqtt5){
+						qos = MQTT_RC_NOT_AUTHORIZED;
+					}else{
+						qos = 0x80;
+					}
+					allowed = false;
+				}else{
+					/* Leader - propose through raft for replication */
+					rc2 = raft_propose_subscribe(context, sub, qos,
+						subscription_identifier, subscription_options);
+					if(rc2 > 0 && rc2 != MOSQ_ERR_SUB_EXISTS){
+						mosquitto__free(sub);
+						mosquitto__free(payload);
+						return rc2;
+					}
+				}
+			}else{
+				rc2 = sub__add(context, sub, qos, subscription_identifier, subscription_options);
+				if(rc2 > 0){
+					mosquitto__free(sub);
+					mosquitto__free(payload);
+					return rc2;
+				}
+			}
+#else
 			rc2 = sub__add(context, sub, qos, subscription_identifier, subscription_options);
 			if(rc2 > 0){
 				mosquitto__free(sub);
 				mosquitto__free(payload);
 				return rc2;
 			}
+#endif
+#ifdef WITH_CLUSTER
+			if(!db.cluster_enabled){
+#endif
 			if(context->protocol == mosq_p_mqtt311 || context->protocol == mosq_p_mqtt31){
 				if(rc2 == MOSQ_ERR_SUCCESS || rc2 == MOSQ_ERR_SUB_EXISTS){
 					if(retain__queue(context, sub, qos, 0)) rc = 1;
@@ -213,7 +251,10 @@ int handle__subscribe(struct mosquitto *context)
 					if(retain__queue(context, sub, qos, subscription_identifier)) rc = 1;
 				}
 			}
-
+#ifdef WITH_CLUSTER
+			}
+			/* In cluster mode, retained messages are handled after raft commit */
+#endif
 			log__printf(NULL, MOSQ_LOG_SUBSCRIBE, "%s %d %s", context->id, qos, sub);
 		}
 		mosquitto__free(sub);

@@ -829,3 +829,56 @@ void sub__tree_print(struct mosquitto__subhier *root, int level)
 		sub__tree_print(branch->children, level+1);
 	}
 }
+
+
+#ifdef WITH_CLUSTER
+/* Add a subscription as part of raft replication.
+ * This is called when applying a committed raft entry.
+ * The client_id is used to look up the context.
+ */
+int sub__add_replicated(const char *client_id, const char *sub, uint8_t qos, uint32_t identifier, int options)
+{
+	struct mosquitto *context = NULL;
+
+	if(!client_id || !sub){
+		return MOSQ_ERR_INVAL;
+	}
+
+	/* Find context by client_id */
+	HASH_FIND(hh_id, db.contexts_by_id, client_id, strlen(client_id), context);
+	if(!context){
+		/* Context doesn't exist - this can happen on followers
+		 * We could create a virtual context here for session state,
+		 * but for now just log and return success */
+		log__printf(NULL, MOSQ_LOG_DEBUG,
+			"Replicated subscription for unknown client %s - ignoring", client_id);
+		return MOSQ_ERR_SUCCESS;
+	}
+
+	return sub__add(context, sub, qos, identifier, options);
+}
+
+
+/* Remove a subscription as part of raft replication.
+ * This is called when applying a committed raft entry.
+ */
+int sub__remove_replicated(const char *client_id, const char *sub)
+{
+	struct mosquitto *context = NULL;
+	uint8_t reason = 0;
+
+	if(!client_id || !sub){
+		return MOSQ_ERR_INVAL;
+	}
+
+	/* Find context by client_id */
+	HASH_FIND(hh_id, db.contexts_by_id, client_id, strlen(client_id), context);
+	if(!context){
+		log__printf(NULL, MOSQ_LOG_DEBUG,
+			"Replicated unsubscription for unknown client %s - ignoring", client_id);
+		return MOSQ_ERR_SUCCESS;
+	}
+
+	return sub__remove(context, sub, &reason);
+}
+#endif

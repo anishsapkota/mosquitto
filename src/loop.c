@@ -53,6 +53,9 @@ Contributors:
 #include "sys_tree.h"
 #include "time_mosq.h"
 #include "util_mosq.h"
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
 
 extern bool flag_reload;
 #ifdef WITH_PERSISTENCE
@@ -197,6 +200,12 @@ int mosquitto_main_loop(struct mosquitto__listener_sock *listensock, int listens
 #endif
 
 		keepalive__check();
+
+#ifdef WITH_CLUSTER
+		if(db.cluster_enabled){
+			raft_cluster_tick();
+		}
+#endif
 
 #ifdef WITH_BRIDGE
 		bridge_check();

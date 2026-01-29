@@ -39,6 +39,10 @@ Contributors:
 #include "tls_mosq.h"
 #include "uthash.h"
 
+#ifdef WITH_CLUSTER
+#include "raft/raft_cluster.h"
+#endif
+
 #ifndef __GNUC__
 #define __attribute__(attrib)
 #endif
@@ -191,6 +195,9 @@ enum struct_ident{
 	id_listener = 1,
 	id_client = 2,
 	id_listener_ws = 3,
+#ifdef WITH_CLUSTER
+	id_raft_peer = 4,
+#endif
 };
 #endif
 
@@ -305,6 +312,16 @@ struct mosquitto__config {
 	int bridge_count;
 #endif
 	struct mosquitto__security_options security_options;
+#ifdef WITH_CLUSTER
+	bool cluster_enabled;
+	int cluster_node_id;
+	uint16_t cluster_port;
+	char **cluster_peers;
+	int cluster_peer_count;
+	int cluster_election_timeout;
+	int cluster_heartbeat_interval;
+	char *cluster_data_dir;
+#endif
 };
 
 
@@ -477,6 +494,10 @@ struct mosquitto_db{
 	int epollfd;
 #endif
 	struct mosquitto_message_v5 *plugin_msgs;
+#ifdef WITH_CLUSTER
+	struct raft_cluster *raft_cluster;
+	bool cluster_enabled;
+#endif
 };
 
 enum mosquitto__bridge_direction{
@@ -605,6 +626,9 @@ int drop_privileges(struct mosquitto__config *config);
  * Server send functions
  * ============================================================ */
 int send__connack(struct mosquitto *context, uint8_t ack, uint8_t reason_code, const mosquitto_property *properties);
+#ifdef WITH_CLUSTER
+int send__connack_server_reference(struct mosquitto *context, const char *server_reference);
+#endif
 int send__suback(struct mosquitto *context, uint16_t mid, uint32_t payloadlen, const void *payload);
 int send__unsuback(struct mosquitto *context, uint16_t mid, int reason_code_count, uint8_t *reason_codes, const mosquitto_property *properties);
 int send__auth(struct mosquitto *context, uint8_t reason_code, const void *auth_data, uint16_t auth_data_len);
@@ -685,6 +709,10 @@ int sub__clean_session(struct mosquitto *context);
 int sub__messages_queue(const char *source_id, const char *topic, uint8_t qos, int retain, struct mosquitto_msg_store **stored);
 int sub__topic_tokenise(const char *subtopic, char **local_sub, char ***topics, const char **sharename);
 void sub__topic_tokens_free(struct sub__token *tokens);
+#ifdef WITH_CLUSTER
+int sub__add_replicated(const char *client_id, const char *sub, uint8_t qos, uint32_t identifier, int options);
+int sub__remove_replicated(const char *client_id, const char *sub);
+#endif
 
 /* ============================================================
  * Context functions
@@ -794,6 +822,12 @@ void retain__clean(struct mosquitto__retainhier **retainhier);
 int retain__queue(struct mosquitto *context, const char *sub, uint8_t sub_qos, uint32_t subscription_identifier);
 int retain__store(const char *topic, struct mosquitto_msg_store *stored, char **split_topics);
 void retain__expire(void);
+#ifdef WITH_CLUSTER
+int retain__store_replicated(const char *topic, const char *source_id,
+	const void *payload, uint32_t payloadlen, uint8_t qos,
+	time_t message_expiry_time);
+int retain__clear_replicated(const char *topic);
+#endif
 
 /* ============================================================
  * Security related functions
