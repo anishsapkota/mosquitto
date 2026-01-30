@@ -853,4 +853,458 @@ int raft_log_deserialize_msg_ack(const uint8_t *buf, size_t buf_len,
     return 0;
 }
 
+
+int raft_log_serialize_will_set(const char *client_id, const char *topic,
+                                const void *payload, uint32_t payloadlen,
+                                uint8_t qos, bool retain,
+                                uint32_t will_delay_interval,
+                                uint32_t message_expiry_interval,
+                                uint8_t *buf, size_t buf_len)
+{
+    size_t client_id_len = client_id ? strlen(client_id) : 0;
+    size_t topic_len = topic ? strlen(topic) : 0;
+    size_t total_len = sizeof(struct raft_entry_will_set) + client_id_len + topic_len + payloadlen;
+
+    if (buf == NULL) {
+        return (int)total_len;
+    }
+    if (buf_len < total_len) {
+        return -1;
+    }
+
+    uint8_t *p = buf;
+    write_header(p, MOSQ_RAFT_WILL_SET, (uint32_t)(total_len - sizeof(struct raft_entry_header)));
+    p += sizeof(struct raft_entry_header);
+
+    write_uint32(p, payloadlen);
+    p += 4;
+    write_uint32(p, will_delay_interval);
+    p += 4;
+    write_uint32(p, message_expiry_interval);
+    p += 4;
+    write_uint16(p, (uint16_t)client_id_len);
+    p += 2;
+    write_uint16(p, (uint16_t)topic_len);
+    p += 2;
+    *p++ = qos;
+    *p++ = retain ? 1 : 0;
+    *p++ = 0; /* reserved */
+    *p++ = 0;
+
+    if (client_id_len > 0) {
+        memcpy(p, client_id, client_id_len);
+        p += client_id_len;
+    }
+    if (topic_len > 0) {
+        memcpy(p, topic, topic_len);
+        p += topic_len;
+    }
+    if (payloadlen > 0 && payload) {
+        memcpy(p, payload, payloadlen);
+    }
+
+    return (int)total_len;
+}
+
+
+int raft_log_serialize_will_clear(const char *client_id,
+                                  uint8_t *buf, size_t buf_len)
+{
+    size_t client_id_len = client_id ? strlen(client_id) : 0;
+    size_t total_len = sizeof(struct raft_entry_will_clear) + client_id_len;
+
+    if (buf == NULL) {
+        return (int)total_len;
+    }
+    if (buf_len < total_len) {
+        return -1;
+    }
+
+    uint8_t *p = buf;
+    write_header(p, MOSQ_RAFT_WILL_CLEAR, (uint32_t)(total_len - sizeof(struct raft_entry_header)));
+    p += sizeof(struct raft_entry_header);
+
+    write_uint16(p, (uint16_t)client_id_len);
+    p += 2;
+    *p++ = 0; /* reserved */
+    *p++ = 0;
+
+    if (client_id_len > 0) {
+        memcpy(p, client_id, client_id_len);
+    }
+
+    return (int)total_len;
+}
+
+
+int raft_log_deserialize_will_set(const uint8_t *buf, size_t buf_len,
+                                  char **client_id, char **topic,
+                                  void **payload, uint32_t *payloadlen,
+                                  uint8_t *qos, bool *retain,
+                                  uint32_t *will_delay_interval,
+                                  uint32_t *message_expiry_interval)
+{
+    uint8_t type;
+    uint32_t data_len;
+
+    if (read_header(buf, buf_len, &type, &data_len) < 0) {
+        return -1;
+    }
+    if (type != MOSQ_RAFT_WILL_SET) {
+        return -1;
+    }
+
+    const uint8_t *p = buf + sizeof(struct raft_entry_header);
+
+    *payloadlen = read_uint32(p);
+    p += 4;
+    *will_delay_interval = read_uint32(p);
+    p += 4;
+    *message_expiry_interval = read_uint32(p);
+    p += 4;
+    uint16_t client_id_len = read_uint16(p);
+    p += 2;
+    uint16_t topic_len = read_uint16(p);
+    p += 2;
+    *qos = *p++;
+    *retain = (*p++ != 0);
+    p += 2; /* reserved */
+
+    *client_id = NULL;
+    *topic = NULL;
+    *payload = NULL;
+
+    if (client_id_len > 0) {
+        *client_id = mosquitto__malloc(client_id_len + 1);
+        if (!*client_id) return -1;
+        memcpy(*client_id, p, client_id_len);
+        (*client_id)[client_id_len] = '\0';
+        p += client_id_len;
+    }
+
+    if (topic_len > 0) {
+        *topic = mosquitto__malloc(topic_len + 1);
+        if (!*topic) {
+            mosquitto__free(*client_id);
+            *client_id = NULL;
+            return -1;
+        }
+        memcpy(*topic, p, topic_len);
+        (*topic)[topic_len] = '\0';
+        p += topic_len;
+    }
+
+    if (*payloadlen > 0) {
+        *payload = mosquitto__malloc(*payloadlen);
+        if (!*payload) {
+            mosquitto__free(*client_id);
+            mosquitto__free(*topic);
+            *client_id = NULL;
+            *topic = NULL;
+            return -1;
+        }
+        memcpy(*payload, p, *payloadlen);
+    }
+
+    return 0;
+}
+
+
+int raft_log_deserialize_will_clear(const uint8_t *buf, size_t buf_len,
+                                    char **client_id)
+{
+    uint8_t type;
+    uint32_t data_len;
+
+    if (read_header(buf, buf_len, &type, &data_len) < 0) {
+        return -1;
+    }
+    if (type != MOSQ_RAFT_WILL_CLEAR) {
+        return -1;
+    }
+
+    const uint8_t *p = buf + sizeof(struct raft_entry_header);
+    uint16_t client_id_len = read_uint16(p);
+    p += 4; /* includes reserved */
+
+    *client_id = NULL;
+    if (client_id_len > 0) {
+        *client_id = mosquitto__malloc(client_id_len + 1);
+        if (!*client_id) return -1;
+        memcpy(*client_id, p, client_id_len);
+        (*client_id)[client_id_len] = '\0';
+    }
+
+    return 0;
+}
+
+
+int raft_log_serialize_inflight_add(const char *client_id, const char *topic,
+                                    const void *payload, uint32_t payloadlen,
+                                    uint16_t mid, uint8_t qos, bool retain,
+                                    uint8_t direction, uint8_t state,
+                                    uint32_t expiry_time,
+                                    uint8_t *buf, size_t buf_len)
+{
+    size_t client_id_len = client_id ? strlen(client_id) : 0;
+    size_t topic_len = topic ? strlen(topic) : 0;
+    size_t total_len = sizeof(struct raft_entry_inflight_add) + client_id_len + topic_len + payloadlen;
+
+    if (buf == NULL) {
+        return (int)total_len;
+    }
+    if (buf_len < total_len) {
+        return -1;
+    }
+
+    uint8_t *p = buf;
+    write_header(p, MOSQ_RAFT_INFLIGHT_ADD, (uint32_t)(total_len - sizeof(struct raft_entry_header)));
+    p += sizeof(struct raft_entry_header);
+
+    write_uint32(p, payloadlen);
+    p += 4;
+    write_uint32(p, expiry_time);
+    p += 4;
+    write_uint16(p, (uint16_t)client_id_len);
+    p += 2;
+    write_uint16(p, (uint16_t)topic_len);
+    p += 2;
+    write_uint16(p, mid);
+    p += 2;
+    *p++ = qos;
+    *p++ = retain ? 1 : 0;
+    *p++ = direction;
+    *p++ = state;
+    *p++ = 0; /* reserved */
+    *p++ = 0;
+
+    if (client_id_len > 0) {
+        memcpy(p, client_id, client_id_len);
+        p += client_id_len;
+    }
+    if (topic_len > 0) {
+        memcpy(p, topic, topic_len);
+        p += topic_len;
+    }
+    if (payloadlen > 0 && payload) {
+        memcpy(p, payload, payloadlen);
+    }
+
+    return (int)total_len;
+}
+
+
+int raft_log_serialize_inflight_update(const char *client_id, uint16_t mid,
+                                       uint8_t direction, uint8_t new_state,
+                                       uint8_t *buf, size_t buf_len)
+{
+    size_t client_id_len = client_id ? strlen(client_id) : 0;
+    size_t total_len = sizeof(struct raft_entry_inflight_update) + client_id_len;
+
+    if (buf == NULL) {
+        return (int)total_len;
+    }
+    if (buf_len < total_len) {
+        return -1;
+    }
+
+    uint8_t *p = buf;
+    write_header(p, MOSQ_RAFT_INFLIGHT_UPDATE, (uint32_t)(total_len - sizeof(struct raft_entry_header)));
+    p += sizeof(struct raft_entry_header);
+
+    write_uint16(p, (uint16_t)client_id_len);
+    p += 2;
+    write_uint16(p, mid);
+    p += 2;
+    *p++ = direction;
+    *p++ = new_state;
+    *p++ = 0; /* reserved */
+    *p++ = 0;
+
+    if (client_id_len > 0) {
+        memcpy(p, client_id, client_id_len);
+    }
+
+    return (int)total_len;
+}
+
+
+int raft_log_serialize_inflight_del(const char *client_id, uint16_t mid,
+                                    uint8_t direction,
+                                    uint8_t *buf, size_t buf_len)
+{
+    size_t client_id_len = client_id ? strlen(client_id) : 0;
+    size_t total_len = sizeof(struct raft_entry_inflight_del) + client_id_len;
+
+    if (buf == NULL) {
+        return (int)total_len;
+    }
+    if (buf_len < total_len) {
+        return -1;
+    }
+
+    uint8_t *p = buf;
+    write_header(p, MOSQ_RAFT_INFLIGHT_DEL, (uint32_t)(total_len - sizeof(struct raft_entry_header)));
+    p += sizeof(struct raft_entry_header);
+
+    write_uint16(p, (uint16_t)client_id_len);
+    p += 2;
+    write_uint16(p, mid);
+    p += 2;
+    *p++ = direction;
+    *p++ = 0; /* reserved */
+    *p++ = 0;
+    *p++ = 0;
+
+    if (client_id_len > 0) {
+        memcpy(p, client_id, client_id_len);
+    }
+
+    return (int)total_len;
+}
+
+
+int raft_log_deserialize_inflight_add(const uint8_t *buf, size_t buf_len,
+                                      char **client_id, char **topic,
+                                      void **payload, uint32_t *payloadlen,
+                                      uint16_t *mid, uint8_t *qos, bool *retain,
+                                      uint8_t *direction, uint8_t *state,
+                                      uint32_t *expiry_time)
+{
+    uint8_t type;
+    uint32_t data_len;
+
+    if (read_header(buf, buf_len, &type, &data_len) < 0) {
+        return -1;
+    }
+    if (type != MOSQ_RAFT_INFLIGHT_ADD) {
+        return -1;
+    }
+
+    const uint8_t *p = buf + sizeof(struct raft_entry_header);
+
+    *payloadlen = read_uint32(p);
+    p += 4;
+    *expiry_time = read_uint32(p);
+    p += 4;
+    uint16_t client_id_len = read_uint16(p);
+    p += 2;
+    uint16_t topic_len = read_uint16(p);
+    p += 2;
+    *mid = read_uint16(p);
+    p += 2;
+    *qos = *p++;
+    *retain = (*p++ != 0);
+    *direction = *p++;
+    *state = *p++;
+    p += 2; /* reserved */
+
+    *client_id = NULL;
+    *topic = NULL;
+    *payload = NULL;
+
+    if (client_id_len > 0) {
+        *client_id = mosquitto__malloc(client_id_len + 1);
+        if (!*client_id) return -1;
+        memcpy(*client_id, p, client_id_len);
+        (*client_id)[client_id_len] = '\0';
+        p += client_id_len;
+    }
+
+    if (topic_len > 0) {
+        *topic = mosquitto__malloc(topic_len + 1);
+        if (!*topic) {
+            mosquitto__free(*client_id);
+            *client_id = NULL;
+            return -1;
+        }
+        memcpy(*topic, p, topic_len);
+        (*topic)[topic_len] = '\0';
+        p += topic_len;
+    }
+
+    if (*payloadlen > 0) {
+        *payload = mosquitto__malloc(*payloadlen);
+        if (!*payload) {
+            mosquitto__free(*client_id);
+            mosquitto__free(*topic);
+            *client_id = NULL;
+            *topic = NULL;
+            return -1;
+        }
+        memcpy(*payload, p, *payloadlen);
+    }
+
+    return 0;
+}
+
+
+int raft_log_deserialize_inflight_update(const uint8_t *buf, size_t buf_len,
+                                         char **client_id, uint16_t *mid,
+                                         uint8_t *direction, uint8_t *new_state)
+{
+    uint8_t type;
+    uint32_t data_len;
+
+    if (read_header(buf, buf_len, &type, &data_len) < 0) {
+        return -1;
+    }
+    if (type != MOSQ_RAFT_INFLIGHT_UPDATE) {
+        return -1;
+    }
+
+    const uint8_t *p = buf + sizeof(struct raft_entry_header);
+    uint16_t client_id_len = read_uint16(p);
+    p += 2;
+    *mid = read_uint16(p);
+    p += 2;
+    *direction = *p++;
+    *new_state = *p++;
+    p += 2; /* reserved */
+
+    *client_id = NULL;
+    if (client_id_len > 0) {
+        *client_id = mosquitto__malloc(client_id_len + 1);
+        if (!*client_id) return -1;
+        memcpy(*client_id, p, client_id_len);
+        (*client_id)[client_id_len] = '\0';
+    }
+
+    return 0;
+}
+
+
+int raft_log_deserialize_inflight_del(const uint8_t *buf, size_t buf_len,
+                                      char **client_id, uint16_t *mid,
+                                      uint8_t *direction)
+{
+    uint8_t type;
+    uint32_t data_len;
+
+    if (read_header(buf, buf_len, &type, &data_len) < 0) {
+        return -1;
+    }
+    if (type != MOSQ_RAFT_INFLIGHT_DEL) {
+        return -1;
+    }
+
+    const uint8_t *p = buf + sizeof(struct raft_entry_header);
+    uint16_t client_id_len = read_uint16(p);
+    p += 2;
+    *mid = read_uint16(p);
+    p += 2;
+    *direction = *p++;
+    p += 3; /* reserved */
+
+    *client_id = NULL;
+    if (client_id_len > 0) {
+        *client_id = mosquitto__malloc(client_id_len + 1);
+        if (!*client_id) return -1;
+        memcpy(*client_id, p, client_id_len);
+        (*client_id)[client_id_len] = '\0';
+    }
+
+    return 0;
+}
+
 #endif /* WITH_CLUSTER */

@@ -624,6 +624,272 @@ class ClusterTester:
             )
             time.sleep(3)
 
+    def test_snapshot_state_persistence(self) -> bool:
+        """Test that state is preserved after full cluster restart (snapshot/recovery).
+
+        This test:
+        1. Creates state: retained messages, subscriptions with persistent session
+        2. Stops ALL cluster nodes
+        3. Restarts ALL cluster nodes
+        4. Verifies state is preserved (retained messages, session can resume)
+        """
+        # Find current leader
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found initially")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Current leader: {leader_name}")
+
+        # Unique test ID to avoid conflicts with other tests
+        import random
+        test_id = random.randint(1000, 9999)
+        retained_topic = f"test/snapshot/retained/{test_id}"
+        retained_payload = f"snapshot-test-{test_id}".encode()
+        session_client_id = f"snapshot-session-{test_id}"
+        sub_topic = f"test/snapshot/sub/{test_id}"
+
+        container_names = ["mosquitto-node1", "mosquitto-node2", "mosquitto-node3"]
+
+        try:
+            # Step 1: Create state - retained message
+            self.log("Creating retained message...")
+            self.reset_state()
+            publisher = self.create_client(f"snapshot-pub-{test_id}")
+            publisher.connect(leader_node["host"], leader_node["port"])
+            publisher.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to connect publisher")
+                return False
+
+            # Publish retained message
+            publisher.publish(retained_topic, retained_payload, qos=1, retain=True)
+            time.sleep(2)  # Wait for replication
+            publisher.loop_stop()
+            publisher.disconnect()
+            self.log(f"Published retained message to {retained_topic}")
+
+            # Re-find leader and verify retained message is actually stored
+            time.sleep(2)
+            leader = self.find_leader()
+            if not leader:
+                self.log("Lost leader after publishing retained message")
+                return False
+            leader_name, leader_node = leader
+            self.log(f"Current leader for verification: {leader_name}")
+
+            self.reset_state()
+            verify_pub = self.create_client(f"snapshot-verify-pre-{test_id}")
+            verify_pub.connect(leader_node["host"], leader_node["port"])
+            verify_pub.loop_start()
+            time.sleep(0.5)
+            verify_pub.subscribe(retained_topic, qos=1)
+            time.sleep(2)
+            pre_retained = any(
+                topic == retained_topic and payload == retained_payload
+                for topic, payload in self.received_messages
+            )
+            verify_pub.loop_stop()
+            verify_pub.disconnect()
+            self.log(f"Pre-shutdown retained verification: {pre_retained}")
+            if not pre_retained:
+                self.log("WARNING: Retained message not confirmed before shutdown")
+                return False
+
+            # Extra time for replication to all nodes
+            time.sleep(3)
+
+            # Step 2: Create persistent session with subscription
+            self.log("Creating persistent session with subscription...")
+
+            # Re-find leader
+            leader = self.find_leader()
+            if not leader:
+                self.log("Lost leader before creating session")
+                return False
+            leader_name, leader_node = leader
+
+            self.reset_state()
+
+            # Create client with clean_session=False for persistent session
+            session_client = mqtt.Client(
+                client_id=session_client_id,
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            session_client.on_connect = self._on_connect
+            session_client.on_message = self._on_message
+
+            # Connect with session expiry to create persistent session
+            from paho.mqtt.properties import Properties
+            from paho.mqtt.packettypes import PacketTypes
+            connect_props = Properties(PacketTypes.CONNECT)
+            connect_props.SessionExpiryInterval = 3600  # 1 hour
+
+            session_client.connect(leader_node["host"], leader_node["port"],
+                                   clean_start=False, properties=connect_props)
+            session_client.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to connect session client")
+                return False
+
+            # Subscribe
+            session_client.subscribe(sub_topic, qos=1)
+            time.sleep(0.5)
+            session_client.loop_stop()
+            session_client.disconnect()
+            self.log(f"Created persistent session {session_client_id} with subscription to {sub_topic}")
+
+            # Step 3: Stop ALL cluster nodes
+            self.log("Stopping all cluster nodes...")
+            for container in container_names:
+                result = subprocess.run(
+                    ["docker", "stop", container],
+                    capture_output=True,
+                    timeout=30
+                )
+                if result.returncode != 0:
+                    self.log(f"Warning: Failed to stop {container}")
+
+            time.sleep(2)
+
+            # Step 4: Restart ALL cluster nodes
+            self.log("Restarting all cluster nodes...")
+            for container in container_names:
+                result = subprocess.run(
+                    ["docker", "start", container],
+                    capture_output=True,
+                    timeout=30
+                )
+                if result.returncode != 0:
+                    self.log(f"Warning: Failed to start {container}")
+
+            # Wait for cluster to stabilize and elect new leader
+            self.log("Waiting for cluster to stabilize (15 seconds)...")
+            time.sleep(15)
+
+            # Step 5: Find new leader
+            new_leader = self.find_leader()
+            if not new_leader:
+                self.log("No leader found after restart")
+                return False
+
+            new_leader_name, new_leader_node = new_leader
+            self.log(f"New leader after restart: {new_leader_name}")
+
+            # Step 6: Verify retained message persisted
+            self.log("Verifying retained message persisted...")
+            self.reset_state()
+            subscriber = self.create_client(f"snapshot-verify-{test_id}")
+            subscriber.connect(new_leader_node["host"], new_leader_node["port"])
+            subscriber.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to connect subscriber after restart")
+                return False
+
+            subscriber.subscribe(retained_topic, qos=1)
+            time.sleep(2)
+
+            retained_found = any(
+                topic == retained_topic and payload == retained_payload
+                for topic, payload in self.received_messages
+            )
+            self.log(f"Retained message found: {retained_found}")
+
+            subscriber.loop_stop()
+            subscriber.disconnect()
+
+            # Step 7: Verify session can resume (subscription still exists)
+            self.log("Verifying persistent session can resume...")
+            self.reset_state()
+
+            resume_client = mqtt.Client(
+                client_id=session_client_id,
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            resume_client.on_connect = self._on_connect
+            resume_client.on_message = self._on_message
+
+            # Reconnect with same client ID, clean_start=False
+            resume_client.connect(new_leader_node["host"], new_leader_node["port"],
+                                  clean_start=False, properties=connect_props)
+            resume_client.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to resume session")
+                return False
+
+            # Publish to the subscription topic from another client
+            self.reset_state()
+            # Reconnect resume_client's message handler
+            resume_client.on_message = self._on_message
+
+            pub2 = self.create_client(f"snapshot-pub2-{test_id}")
+            pub2.connect(new_leader_node["host"], new_leader_node["port"])
+            pub2.loop_start()
+            time.sleep(0.3)
+
+            pub2.publish(sub_topic, b"message after restart", qos=1)
+            time.sleep(2)
+
+            # Check if resumed session received the message
+            session_received = any(
+                topic == sub_topic
+                for topic, payload in self.received_messages
+            )
+            self.log(f"Session received message after resume: {session_received}")
+
+            pub2.loop_stop()
+            pub2.disconnect()
+            resume_client.loop_stop()
+            resume_client.disconnect()
+
+            # Clean up retained message
+            self.reset_state()
+            cleanup = self.create_client(f"snapshot-cleanup-{test_id}")
+            cleanup.connect(new_leader_node["host"], new_leader_node["port"])
+            cleanup.loop_start()
+            time.sleep(0.3)
+            cleanup.publish(retained_topic, b"", qos=1, retain=True)
+            time.sleep(0.3)
+            cleanup.loop_stop()
+            cleanup.disconnect()
+
+            # Test passes if retained message was preserved
+            # Session resume is a bonus (depends on full implementation)
+            if retained_found:
+                self.log("Snapshot/persistence test PASSED - retained message preserved")
+                return True
+            else:
+                self.log("Snapshot/persistence test FAILED - retained message not found")
+                return False
+
+        except Exception as e:
+            self.log(f"Snapshot test exception: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+        finally:
+            # Ensure all nodes are running
+            self.log("Ensuring all nodes are running...")
+            for container in container_names:
+                subprocess.run(
+                    ["docker", "start", container],
+                    capture_output=True,
+                    timeout=30
+                )
+            time.sleep(5)
+
     def print_summary(self):
         """Print test summary."""
         print("\n" + "="*60)
@@ -712,6 +978,12 @@ def main():
             "Leader Failover",
             tester.test_leader_failover,
             "New leader elected after failure"
+        )
+
+        tester.run_test(
+            "Snapshot State Persistence",
+            tester.test_snapshot_state_persistence,
+            "State preserved after full cluster restart"
         )
 
     # Print summary

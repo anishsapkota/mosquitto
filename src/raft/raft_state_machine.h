@@ -141,6 +141,38 @@ int raft_apply_msg_queue(const char *client_id, const char *topic,
  */
 int raft_apply_msg_ack(const char *client_id, uint16_t mid);
 
+/**
+ * Apply a will set entry (store will message for client)
+ */
+int raft_apply_will_set(const char *client_id, const char *topic,
+                        const void *payload, uint32_t payloadlen,
+                        uint8_t qos, bool retain,
+                        uint32_t will_delay, uint32_t expiry);
+
+/**
+ * Apply a will clear entry (clear will message for client)
+ */
+int raft_apply_will_clear(const char *client_id);
+
+/**
+ * Apply an inflight add entry (add message to inflight queue)
+ */
+int raft_apply_inflight_add(const char *client_id, const char *topic,
+                            const void *payload, uint32_t payloadlen,
+                            uint16_t mid, uint8_t qos, bool retain,
+                            uint8_t direction, uint8_t state, uint32_t expiry);
+
+/**
+ * Apply an inflight update entry (update inflight message state)
+ */
+int raft_apply_inflight_update(const char *client_id, uint16_t mid,
+                               uint8_t direction, uint8_t new_state);
+
+/**
+ * Apply an inflight delete entry (remove message from inflight)
+ */
+int raft_apply_inflight_del(const char *client_id, uint16_t mid, uint8_t direction);
+
 /* ============================================================
  * Snapshot Support
  * ============================================================ */

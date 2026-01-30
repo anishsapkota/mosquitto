@@ -170,6 +170,12 @@ uint64_t raft_cluster_get_commit_index(void);
  */
 bool raft_cluster_is_committed(uint64_t log_index);
 
+/**
+ * Manually create a snapshot of the current state
+ * @return MOSQ_ERR_SUCCESS on success, error code otherwise
+ */
+int raft_cluster_create_snapshot(void);
+
 /* ============================================================
  * Replication Operations - Subscriptions
  * ============================================================ */
@@ -258,6 +264,34 @@ int raft_propose_client_disconnect(struct mosquitto *context);
 int raft_propose_session_delete(const char *client_id);
 
 /* ============================================================
+ * Replication Operations - Will Messages
+ * ============================================================ */
+
+/**
+ * Propose storing a will message through raft consensus
+ * @param context Client context
+ * @param topic Will topic
+ * @param payload Will payload
+ * @param payloadlen Will payload length
+ * @param qos Will QoS
+ * @param retain Will retain flag
+ * @param will_delay Will delay interval
+ * @param expiry Message expiry interval
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_will_set(struct mosquitto *context, const char *topic,
+                          const void *payload, uint32_t payloadlen,
+                          uint8_t qos, bool retain,
+                          uint32_t will_delay, uint32_t expiry);
+
+/**
+ * Propose clearing a will message through raft consensus
+ * @param context Client context
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_will_clear(struct mosquitto *context);
+
+/* ============================================================
  * Replication Operations - Message Queue
  * ============================================================ */
 
@@ -279,6 +313,51 @@ int raft_propose_msg_queue(const char *client_id, struct mosquitto_msg_store *st
  * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
  */
 int raft_propose_msg_ack(const char *client_id, uint16_t mid);
+
+/* ============================================================
+ * Replication Operations - Inflight Messages
+ * ============================================================ */
+
+/**
+ * Propose adding a message to inflight queue through raft
+ * @param context Client context
+ * @param topic Message topic
+ * @param payload Message payload
+ * @param payloadlen Payload length
+ * @param mid Message ID
+ * @param qos QoS level
+ * @param retain Retain flag
+ * @param direction Message direction (mosq_md_in or mosq_md_out)
+ * @param state Message state
+ * @param expiry Message expiry time
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_inflight_add(struct mosquitto *context, const char *topic,
+                              const void *payload, uint32_t payloadlen,
+                              uint16_t mid, uint8_t qos, bool retain,
+                              uint8_t direction, uint8_t state,
+                              uint32_t expiry);
+
+/**
+ * Propose updating inflight message state through raft
+ * @param context Client context
+ * @param mid Message ID
+ * @param direction Message direction
+ * @param new_state New message state
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_inflight_update(struct mosquitto *context, uint16_t mid,
+                                 uint8_t direction, uint8_t new_state);
+
+/**
+ * Propose removing a message from inflight through raft
+ * @param context Client context
+ * @param mid Message ID
+ * @param direction Message direction
+ * @return MOSQ_ERR_SUCCESS if proposed, error otherwise
+ */
+int raft_propose_inflight_del(struct mosquitto *context, uint16_t mid,
+                              uint8_t direction);
 
 /* ============================================================
  * Network Socket Management

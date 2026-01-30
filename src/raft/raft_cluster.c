@@ -74,6 +74,10 @@ struct raft_cluster {
     /* Pending operations */
     struct raft_pending_op *pending_ops;
 
+    /* Snapshot state */
+    uint64_t last_snapshot_index;
+    uint64_t last_snapshot_check_ms;
+
     /* Running state */
     bool running;
     bool initialized;
@@ -577,6 +581,25 @@ int raft_cluster_init(struct raft_cluster_config *config)
         return rc;
     }
 
+    /* Load snapshot if present and restore state */
+    if (raft_persist_has_snapshot()) {
+        uint64_t snap_index, snap_term;
+        uint8_t *snap_data = NULL;
+        size_t snap_len = 0;
+
+        rc = raft_persist_load_snapshot(&snap_index, &snap_term, &snap_data, &snap_len);
+        if (rc == MOSQ_ERR_SUCCESS && snap_data && snap_len > 0) {
+            log__printf(NULL, MOSQ_LOG_INFO, "Raft: Restoring snapshot at index %lu term %lu",
+                        (unsigned long)snap_index, (unsigned long)snap_term);
+
+            rc = raft_state_machine_restore_snapshot(snap_data, snap_len, snap_index, snap_term);
+            if (rc != MOSQ_ERR_SUCCESS) {
+                log__printf(NULL, MOSQ_LOG_ERR, "Raft: Failed to restore snapshot: %d", rc);
+            }
+            mosquitto__free(snap_data);
+        }
+    }
+
     /* Initialize transport */
     rc = raft_transport_init(cluster->config.cluster_port);
     if (rc != MOSQ_ERR_SUCCESS) {
@@ -620,12 +643,32 @@ int raft_cluster_init(struct raft_cluster_config *config)
     /* Initial state */
     cluster->state = RAFT_STATE_FOLLOWER;
     cluster->leader_id = -1;
-    cluster->commit_index = 0;
-    cluster->last_applied = 0;
+
+    /* Set commit_index and last_applied from snapshot/log state */
+    uint64_t snap_idx = 0, snap_term = 0;
+    if (raft_persist_get_snapshot_info(&snap_idx, &snap_term) == MOSQ_ERR_SUCCESS) {
+        cluster->commit_index = snap_idx;
+        cluster->last_applied = snap_idx;
+        cluster->last_snapshot_index = snap_idx;
+    } else {
+        cluster->commit_index = 0;
+        cluster->last_applied = 0;
+        cluster->last_snapshot_index = 0;
+    }
+    cluster->last_snapshot_check_ms = 0;
+
+    /* If we have log entries after the snapshot, set commit_index to last log entry */
+    uint64_t last_log_idx = raft_persist_get_last_index();
+    if (last_log_idx > cluster->commit_index) {
+        /* During recovery, we'll apply these entries in raft_cluster_start() */
+        cluster->commit_index = last_log_idx;
+    }
+
     cluster->initialized = true;
 
-    log__printf(NULL, MOSQ_LOG_INFO, "Raft: Cluster initialized, node %d, term %lu",
-                cluster->config.node_id, (unsigned long)cluster->current_term);
+    log__printf(NULL, MOSQ_LOG_INFO, "Raft: Cluster initialized, node %d, term %lu, commit_index %lu",
+                cluster->config.node_id, (unsigned long)cluster->current_term,
+                (unsigned long)cluster->commit_index);
 
     return MOSQ_ERR_SUCCESS;
 }
@@ -706,6 +749,45 @@ void raft_cluster_stop(void)
  * Public API - Periodic Processing
  * ============================================================ */
 
+/* Snapshot creation threshold - create snapshot after this many new entries */
+#define RAFT_SNAPSHOT_THRESHOLD 1000
+/* Snapshot check interval in milliseconds */
+#define RAFT_SNAPSHOT_CHECK_INTERVAL_MS 30000
+
+static void maybe_create_snapshot(void)
+{
+    uint64_t entries_since_snapshot;
+
+    if (!cluster || cluster->state != RAFT_STATE_LEADER) {
+        return;  /* Only leaders create snapshots */
+    }
+
+    entries_since_snapshot = cluster->last_applied - cluster->last_snapshot_index;
+
+    if (entries_since_snapshot < RAFT_SNAPSHOT_THRESHOLD) {
+        return;  /* Not enough entries yet */
+    }
+
+    /* Create snapshot */
+    uint8_t *snapshot_data = NULL;
+    size_t snapshot_len = 0;
+    uint64_t snap_index, snap_term;
+
+    int rc = raft_state_machine_create_snapshot(&snapshot_data, &snapshot_len,
+                                                 &snap_index, &snap_term);
+    if (rc == MOSQ_ERR_SUCCESS && snapshot_data && snapshot_len > 0) {
+        rc = raft_persist_save_snapshot(snap_index, snap_term, snapshot_data, snapshot_len);
+        if (rc == MOSQ_ERR_SUCCESS) {
+            cluster->last_snapshot_index = snap_index;
+            log__printf(NULL, MOSQ_LOG_INFO, "Raft: Created snapshot at index %lu",
+                        (unsigned long)snap_index);
+        } else {
+            log__printf(NULL, MOSQ_LOG_ERR, "Raft: Failed to save snapshot: %d", rc);
+        }
+        mosquitto__free(snapshot_data);
+    }
+}
+
 void raft_cluster_tick(void)
 {
     uint64_t now_ms;
@@ -735,6 +817,12 @@ void raft_cluster_tick(void)
                 );
             }
             cluster->last_heartbeat_ms = now_ms;
+        }
+
+        /* Periodically check if we should create a snapshot */
+        if (now_ms >= cluster->last_snapshot_check_ms + RAFT_SNAPSHOT_CHECK_INTERVAL_MS) {
+            maybe_create_snapshot();
+            cluster->last_snapshot_check_ms = now_ms;
         }
     } else {
         /* Check election timeout */
@@ -811,6 +899,41 @@ uint64_t raft_cluster_get_commit_index(void)
 bool raft_cluster_is_committed(uint64_t log_index)
 {
     return cluster && log_index <= cluster->commit_index;
+}
+
+
+int raft_cluster_create_snapshot(void)
+{
+    uint8_t *snapshot_data = NULL;
+    size_t snapshot_len = 0;
+    uint64_t snap_index, snap_term;
+    int rc;
+
+    if (!cluster || !cluster->running) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    /* Create snapshot */
+    rc = raft_state_machine_create_snapshot(&snapshot_data, &snapshot_len,
+                                             &snap_index, &snap_term);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        return rc;
+    }
+
+    if (!snapshot_data || snapshot_len == 0) {
+        return MOSQ_ERR_UNKNOWN;
+    }
+
+    /* Save snapshot to disk */
+    rc = raft_persist_save_snapshot(snap_index, snap_term, snapshot_data, snapshot_len);
+    if (rc == MOSQ_ERR_SUCCESS) {
+        cluster->last_snapshot_index = snap_index;
+        log__printf(NULL, MOSQ_LOG_INFO, "Raft: Created snapshot at index %lu (manual)",
+                    (unsigned long)snap_index);
+    }
+
+    mosquitto__free(snapshot_data);
+    return rc;
 }
 
 
@@ -1090,6 +1213,121 @@ int raft_propose_msg_ack(const char *client_id, uint16_t mid)
     }
 
     return propose_entry(buf, len, NULL, MOSQ_RAFT_MSG_ACK);
+}
+
+
+int raft_propose_will_set(struct mosquitto *context, const char *topic,
+                          const void *payload, uint32_t payloadlen,
+                          uint8_t qos, bool retain,
+                          uint32_t will_delay, uint32_t expiry)
+{
+    if (!context || !context->id || !topic) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    /* Calculate required buffer size */
+    int needed = raft_log_serialize_will_set(context->id, topic,
+        payload, payloadlen, qos, retain, will_delay, expiry, NULL, 0);
+
+    uint8_t *buf = mosquitto__malloc(needed);
+    if (!buf) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    int len = raft_log_serialize_will_set(context->id, topic,
+        payload, payloadlen, qos, retain, will_delay, expiry, buf, needed);
+
+    int rc = propose_entry(buf, len, context, MOSQ_RAFT_WILL_SET);
+    mosquitto__free(buf);
+
+    return rc;
+}
+
+
+int raft_propose_will_clear(struct mosquitto *context)
+{
+    uint8_t buf[256];
+    int len;
+
+    if (!context || !context->id) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    len = raft_log_serialize_will_clear(context->id, buf, sizeof(buf));
+    if (len < 0) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    return propose_entry(buf, len, context, MOSQ_RAFT_WILL_CLEAR);
+}
+
+
+int raft_propose_inflight_add(struct mosquitto *context, const char *topic,
+                              const void *payload, uint32_t payloadlen,
+                              uint16_t mid, uint8_t qos, bool retain,
+                              uint8_t direction, uint8_t state,
+                              uint32_t expiry)
+{
+    if (!context || !context->id || !topic) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    /* Calculate required buffer size */
+    int needed = raft_log_serialize_inflight_add(context->id, topic,
+        payload, payloadlen, mid, qos, retain, direction, state, expiry, NULL, 0);
+
+    uint8_t *buf = mosquitto__malloc(needed);
+    if (!buf) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    int len = raft_log_serialize_inflight_add(context->id, topic,
+        payload, payloadlen, mid, qos, retain, direction, state, expiry, buf, needed);
+
+    int rc = propose_entry(buf, len, context, MOSQ_RAFT_INFLIGHT_ADD);
+    mosquitto__free(buf);
+
+    return rc;
+}
+
+
+int raft_propose_inflight_update(struct mosquitto *context, uint16_t mid,
+                                 uint8_t direction, uint8_t new_state)
+{
+    uint8_t buf[256];
+    int len;
+
+    if (!context || !context->id) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    len = raft_log_serialize_inflight_update(context->id, mid, direction, new_state,
+                                             buf, sizeof(buf));
+    if (len < 0) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    return propose_entry(buf, len, context, MOSQ_RAFT_INFLIGHT_UPDATE);
+}
+
+
+int raft_propose_inflight_del(struct mosquitto *context, uint16_t mid,
+                              uint8_t direction)
+{
+    uint8_t buf[256];
+    int len;
+
+    if (!context || !context->id) {
+        return MOSQ_ERR_INVAL;
+    }
+
+    len = raft_log_serialize_inflight_del(context->id, mid, direction,
+                                          buf, sizeof(buf));
+    if (len < 0) {
+        return MOSQ_ERR_NOMEM;
+    }
+
+    return propose_entry(buf, len, context, MOSQ_RAFT_INFLIGHT_DEL);
 }
 
 

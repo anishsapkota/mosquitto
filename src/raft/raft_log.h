@@ -36,6 +36,11 @@ enum mosq_raft_entry_type {
     MOSQ_RAFT_RETAIN_CLEAR = 7,      /* Retained message cleared */
     MOSQ_RAFT_MSG_QUEUE = 8,         /* Message queued for offline client */
     MOSQ_RAFT_MSG_ACK = 9,           /* Message acknowledged/delivered */
+    MOSQ_RAFT_WILL_SET = 10,         /* Will message set for client */
+    MOSQ_RAFT_WILL_CLEAR = 11,       /* Will message cleared for client */
+    MOSQ_RAFT_INFLIGHT_ADD = 12,     /* Add message to inflight queue */
+    MOSQ_RAFT_INFLIGHT_UPDATE = 13,  /* Update inflight message state (QoS 2) */
+    MOSQ_RAFT_INFLIGHT_DEL = 14,     /* Remove from inflight (completed) */
 };
 
 /* Base header for all raft entries */
@@ -161,6 +166,79 @@ struct raft_entry_msg_ack {
      */
 };
 
+/* Entry: Will Set (stores will message for client) */
+struct raft_entry_will_set {
+    struct raft_entry_header header;
+    uint32_t payloadlen;
+    uint32_t will_delay_interval;
+    uint32_t message_expiry_interval;
+    uint16_t client_id_len;
+    uint16_t topic_len;
+    uint8_t qos;
+    uint8_t retain;
+    uint8_t reserved[2];
+    /* Followed by:
+     * - client_id (client_id_len bytes)
+     * - topic (topic_len bytes)
+     * - payload (payloadlen bytes)
+     */
+};
+
+/* Entry: Will Clear */
+struct raft_entry_will_clear {
+    struct raft_entry_header header;
+    uint16_t client_id_len;
+    uint8_t reserved[2];
+    /* Followed by:
+     * - client_id (client_id_len bytes)
+     */
+};
+
+/* Entry: Inflight Add (add message to inflight queue) */
+struct raft_entry_inflight_add {
+    struct raft_entry_header header;
+    uint32_t payloadlen;
+    uint32_t message_expiry_time;
+    uint16_t client_id_len;
+    uint16_t topic_len;
+    uint16_t mid;
+    uint8_t qos;
+    uint8_t retain;
+    uint8_t direction;   /* mosq_md_in or mosq_md_out */
+    uint8_t state;       /* enum mosquitto_msg_state */
+    uint8_t reserved[2];
+    /* Followed by:
+     * - client_id (client_id_len bytes)
+     * - topic (topic_len bytes)
+     * - payload (payloadlen bytes)
+     */
+};
+
+/* Entry: Inflight Update (update inflight message state) */
+struct raft_entry_inflight_update {
+    struct raft_entry_header header;
+    uint16_t client_id_len;
+    uint16_t mid;
+    uint8_t direction;
+    uint8_t new_state;   /* new enum mosquitto_msg_state */
+    uint8_t reserved[2];
+    /* Followed by:
+     * - client_id (client_id_len bytes)
+     */
+};
+
+/* Entry: Inflight Delete (remove from inflight) */
+struct raft_entry_inflight_del {
+    struct raft_entry_header header;
+    uint16_t client_id_len;
+    uint16_t mid;
+    uint8_t direction;
+    uint8_t reserved[3];
+    /* Followed by:
+     * - client_id (client_id_len bytes)
+     */
+};
+
 /* ============================================================
  * Serialization Functions
  * ============================================================ */
@@ -233,6 +311,46 @@ int raft_log_serialize_msg_queue(const char *client_id, const char *topic,
  */
 int raft_log_serialize_msg_ack(const char *client_id, uint16_t mid,
                                uint8_t *buf, size_t buf_len);
+
+/**
+ * Serialize a will set entry
+ */
+int raft_log_serialize_will_set(const char *client_id, const char *topic,
+                                const void *payload, uint32_t payloadlen,
+                                uint8_t qos, bool retain,
+                                uint32_t will_delay_interval,
+                                uint32_t message_expiry_interval,
+                                uint8_t *buf, size_t buf_len);
+
+/**
+ * Serialize a will clear entry
+ */
+int raft_log_serialize_will_clear(const char *client_id,
+                                  uint8_t *buf, size_t buf_len);
+
+/**
+ * Serialize an inflight add entry
+ */
+int raft_log_serialize_inflight_add(const char *client_id, const char *topic,
+                                    const void *payload, uint32_t payloadlen,
+                                    uint16_t mid, uint8_t qos, bool retain,
+                                    uint8_t direction, uint8_t state,
+                                    uint32_t expiry_time,
+                                    uint8_t *buf, size_t buf_len);
+
+/**
+ * Serialize an inflight update entry
+ */
+int raft_log_serialize_inflight_update(const char *client_id, uint16_t mid,
+                                       uint8_t direction, uint8_t new_state,
+                                       uint8_t *buf, size_t buf_len);
+
+/**
+ * Serialize an inflight delete entry
+ */
+int raft_log_serialize_inflight_del(const char *client_id, uint16_t mid,
+                                    uint8_t direction,
+                                    uint8_t *buf, size_t buf_len);
 
 /* ============================================================
  * Deserialization Functions
@@ -316,6 +434,46 @@ int raft_log_deserialize_msg_queue(const uint8_t *buf, size_t buf_len,
  */
 int raft_log_deserialize_msg_ack(const uint8_t *buf, size_t buf_len,
                                  char **client_id, uint16_t *mid);
+
+/**
+ * Deserialize a will set entry
+ */
+int raft_log_deserialize_will_set(const uint8_t *buf, size_t buf_len,
+                                  char **client_id, char **topic,
+                                  void **payload, uint32_t *payloadlen,
+                                  uint8_t *qos, bool *retain,
+                                  uint32_t *will_delay_interval,
+                                  uint32_t *message_expiry_interval);
+
+/**
+ * Deserialize a will clear entry
+ */
+int raft_log_deserialize_will_clear(const uint8_t *buf, size_t buf_len,
+                                    char **client_id);
+
+/**
+ * Deserialize an inflight add entry
+ */
+int raft_log_deserialize_inflight_add(const uint8_t *buf, size_t buf_len,
+                                      char **client_id, char **topic,
+                                      void **payload, uint32_t *payloadlen,
+                                      uint16_t *mid, uint8_t *qos, bool *retain,
+                                      uint8_t *direction, uint8_t *state,
+                                      uint32_t *expiry_time);
+
+/**
+ * Deserialize an inflight update entry
+ */
+int raft_log_deserialize_inflight_update(const uint8_t *buf, size_t buf_len,
+                                         char **client_id, uint16_t *mid,
+                                         uint8_t *direction, uint8_t *new_state);
+
+/**
+ * Deserialize an inflight delete entry
+ */
+int raft_log_deserialize_inflight_del(const uint8_t *buf, size_t buf_len,
+                                      char **client_id, uint16_t *mid,
+                                      uint8_t *direction);
 
 #endif /* WITH_CLUSTER */
 
