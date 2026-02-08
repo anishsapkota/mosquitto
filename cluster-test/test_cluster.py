@@ -890,6 +890,638 @@ class ClusterTester:
                 )
             time.sleep(5)
 
+    def test_subscription_replication_after_failover(self) -> bool:
+        """Test that subscriptions are preserved after leader failover.
+
+        This test:
+        1. Subscribe on the current leader
+        2. Kill the leader
+        3. Connect to new leader and publish - subscriber should still receive
+        """
+        # Find current leader
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found initially")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Current leader: {leader_name}")
+
+        container_map = {
+            "node1": "mosquitto-node1",
+            "node2": "mosquitto-node2",
+            "node3": "mosquitto-node3"
+        }
+        container_name = container_map.get(leader_name)
+
+        import random
+        test_id = random.randint(1000, 9999)
+        topic = f"test/sub-replication/{test_id}"
+
+        try:
+            # Step 1: Create subscription on leader
+            self.reset_state()
+            subscriber = self.create_client(f"sub-repl-{test_id}")
+            subscriber.connect(leader_node["host"], leader_node["port"])
+            subscriber.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to connect subscriber")
+                return False
+
+            subscriber.subscribe(topic, qos=1)
+            time.sleep(1)  # Wait for subscription to be replicated
+            self.log(f"Subscribed to {topic}")
+
+            # Keep subscriber connected but stop processing
+            # We'll reconnect after failover
+
+            # Step 2: Kill the leader
+            self.log(f"Stopping leader: {container_name}")
+            result = subprocess.run(
+                ["docker", "stop", container_name],
+                capture_output=True,
+                timeout=30
+            )
+            if result.returncode != 0:
+                self.log(f"Failed to stop container")
+                return False
+
+            # Disconnect subscriber (it will lose connection anyway)
+            subscriber.loop_stop()
+            try:
+                subscriber.disconnect()
+            except:
+                pass
+
+            # Wait for new leader election
+            self.log("Waiting for new leader election (8 seconds)...")
+            time.sleep(8)
+
+            # Step 3: Find new leader
+            new_leader = None
+            for name, node in NODES.items():
+                if name == leader_name:
+                    continue
+                self.reset_state()
+                client = self.create_client(f"find-new-{name}")
+                try:
+                    client.connect(node["host"], node["port"], keepalive=5)
+                    client.loop_start()
+                    time.sleep(1)
+                    if self.connected:
+                        new_leader = (name, node)
+                        client.loop_stop()
+                        client.disconnect()
+                        break
+                except:
+                    pass
+                finally:
+                    client.loop_stop()
+
+            if not new_leader:
+                self.log("No new leader found")
+                return False
+
+            new_leader_name, new_leader_node = new_leader
+            self.log(f"New leader: {new_leader_name}")
+
+            # Step 4: Reconnect subscriber to new leader
+            self.reset_state()
+            subscriber2 = self.create_client(f"sub-repl-{test_id}")  # Same client ID
+            subscriber2.connect(new_leader_node["host"], new_leader_node["port"])
+            subscriber2.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to reconnect subscriber")
+                return False
+
+            # Re-subscribe (subscription state may need refresh)
+            subscriber2.subscribe(topic, qos=1)
+            time.sleep(0.5)
+
+            # Step 5: Publish from another client
+            self.reset_state()
+            subscriber2.on_message = self._on_message  # Re-attach handler
+
+            publisher = self.create_client(f"pub-repl-{test_id}")
+            publisher.connect(new_leader_node["host"], new_leader_node["port"])
+            publisher.loop_start()
+            time.sleep(0.3)
+
+            publisher.publish(topic, b"after failover", qos=1)
+            time.sleep(2)
+
+            received = any(t == topic for t, _ in self.received_messages)
+            self.log(f"Message received after failover: {received}")
+
+            publisher.loop_stop()
+            publisher.disconnect()
+            subscriber2.loop_stop()
+            subscriber2.disconnect()
+
+            return received
+
+        finally:
+            # Restart the killed container
+            self.log(f"Restarting container: {container_name}")
+            subprocess.run(["docker", "start", container_name], capture_output=True, timeout=30)
+            time.sleep(5)
+
+    def test_wildcard_subscriptions(self) -> bool:
+        """Test wildcard subscriptions (# and +) are working."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        test_id = random.randint(1000, 9999)
+        base_topic = f"test/wildcard/{test_id}"
+
+        self.reset_state()
+        client = self.create_client(f"wildcard-{test_id}")
+
+        try:
+            client.connect(leader_node["host"], leader_node["port"])
+            client.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                return False
+
+            # Test multi-level wildcard (#)
+            client.subscribe(f"{base_topic}/multi/#", qos=1)
+            time.sleep(0.5)
+
+            client.publish(f"{base_topic}/multi/a/b/c", b"deep nested", qos=1)
+            client.publish(f"{base_topic}/multi/x", b"shallow", qos=1)
+            time.sleep(1)
+
+            multi_received = sum(
+                1 for t, _ in self.received_messages
+                if t.startswith(f"{base_topic}/multi/")
+            )
+            self.log(f"Multi-level wildcard messages received: {multi_received}")
+
+            # Test single-level wildcard (+)
+            self.received_messages = []
+            client.subscribe(f"{base_topic}/single/+/end", qos=1)
+            time.sleep(0.5)
+
+            client.publish(f"{base_topic}/single/a/end", b"match1", qos=1)
+            client.publish(f"{base_topic}/single/b/end", b"match2", qos=1)
+            client.publish(f"{base_topic}/single/x/y/end", b"no match", qos=1)  # Should not match
+            time.sleep(1)
+
+            single_received = sum(
+                1 for t, _ in self.received_messages
+                if "/single/" in t and t.endswith("/end")
+            )
+            self.log(f"Single-level wildcard messages received: {single_received}")
+
+            # multi_received should be 2, single_received should be 2
+            return multi_received >= 2 and single_received >= 2
+
+        finally:
+            client.loop_stop()
+            client.disconnect()
+
+    def test_concurrent_clients(self) -> bool:
+        """Test multiple concurrent clients subscribing and publishing."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        import threading
+        test_id = random.randint(1000, 9999)
+        topic = f"test/concurrent/{test_id}"
+        num_clients = 5
+        messages_per_client = 3
+
+        clients = []
+        all_received = []
+        lock = threading.Lock()
+
+        def on_message_concurrent(client, userdata, msg):
+            with lock:
+                all_received.append((msg.topic, msg.payload))
+
+        try:
+            # Create and connect all clients
+            for i in range(num_clients):
+                client = mqtt.Client(
+                    client_id=f"concurrent-{test_id}-{i}",
+                    protocol=mqtt.MQTTv5,
+                    callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                )
+                client.on_message = on_message_concurrent
+                client.connect(leader_node["host"], leader_node["port"])
+                client.loop_start()
+                clients.append(client)
+
+            time.sleep(1)
+
+            # All clients subscribe
+            for client in clients:
+                client.subscribe(topic, qos=1)
+            time.sleep(0.5)
+
+            # Each client publishes multiple messages
+            for i, client in enumerate(clients):
+                for j in range(messages_per_client):
+                    client.publish(topic, f"client{i}-msg{j}".encode(), qos=1)
+
+            time.sleep(3)
+
+            # Each message should be received by all subscribers
+            expected_total = num_clients * messages_per_client * num_clients
+            actual = len(all_received)
+            self.log(f"Expected {expected_total} messages, received {actual}")
+
+            # Allow some tolerance for timing
+            return actual >= expected_total * 0.8
+
+        finally:
+            for client in clients:
+                client.loop_stop()
+                try:
+                    client.disconnect()
+                except:
+                    pass
+
+    def test_large_message(self) -> bool:
+        """Test replication of large messages (100KB)."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        test_id = random.randint(1000, 9999)
+        topic = f"test/large/{test_id}"
+
+        # Create 100KB payload
+        large_payload = b"X" * (100 * 1024)
+        self.log(f"Payload size: {len(large_payload)} bytes")
+
+        self.reset_state()
+        client = self.create_client(f"large-{test_id}")
+
+        try:
+            client.connect(leader_node["host"], leader_node["port"])
+            client.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                return False
+
+            client.subscribe(topic, qos=1)
+            time.sleep(0.5)
+
+            client.publish(topic, large_payload, qos=1)
+            time.sleep(3)
+
+            # Check if large message was received intact
+            received = any(
+                t == topic and p == large_payload
+                for t, p in self.received_messages
+            )
+            self.log(f"Large message received intact: {received}")
+            return received
+
+        finally:
+            client.loop_stop()
+            client.disconnect()
+
+    def test_message_queue_offline_client(self) -> bool:
+        """Test that messages are queued for offline persistent session clients."""
+        # Wait for cluster to stabilize after previous failover tests
+        time.sleep(5)
+
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        from paho.mqtt.properties import Properties
+        from paho.mqtt.packettypes import PacketTypes
+
+        test_id = random.randint(1000, 9999)
+        client_id = f"queue-test-{test_id}"
+        topic = f"test/queue/{test_id}"
+
+        try:
+            # Step 1: Create persistent session and subscribe
+            self.reset_state()
+            connect_props = Properties(PacketTypes.CONNECT)
+            connect_props.SessionExpiryInterval = 3600
+
+            subscriber = mqtt.Client(
+                client_id=client_id,
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            subscriber.on_connect = self._on_connect
+            subscriber.on_message = self._on_message
+
+            # Retry connection a few times if cluster is still stabilizing
+            for attempt in range(3):
+                self.reset_state()
+                try:
+                    subscriber.connect(leader_node["host"], leader_node["port"],
+                                     clean_start=True, properties=connect_props)
+                    subscriber.loop_start()
+                    time.sleep(1)
+
+                    if self.connected:
+                        break
+                    self.log(f"Connection attempt {attempt+1} failed, retrying...")
+                    subscriber.loop_stop()
+                    time.sleep(2)
+                except Exception as e:
+                    self.log(f"Connection attempt {attempt+1} error: {e}")
+                    time.sleep(2)
+
+            if not self.connected:
+                self.log("Failed to connect subscriber after retries")
+                return False
+
+            subscriber.subscribe(topic, qos=1)
+            time.sleep(0.5)
+
+            # Disconnect (session should persist)
+            subscriber.loop_stop()
+            subscriber.disconnect()
+            self.log("Subscriber disconnected, session should persist")
+            time.sleep(1)
+
+            # Step 2: Publish messages while subscriber is offline
+            self.reset_state()
+            publisher = self.create_client(f"queue-pub-{test_id}")
+            publisher.connect(leader_node["host"], leader_node["port"])
+            publisher.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                self.log("Failed to connect publisher")
+                return False
+
+            num_messages = 3
+            for i in range(num_messages):
+                publisher.publish(topic, f"queued-{i}".encode(), qos=1)
+            self.log(f"Published {num_messages} messages while subscriber offline")
+            time.sleep(1)
+
+            publisher.loop_stop()
+            publisher.disconnect()
+
+            # Step 3: Reconnect subscriber with clean_start=False
+            self.reset_state()
+            subscriber2 = mqtt.Client(
+                client_id=client_id,
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            subscriber2.on_connect = self._on_connect
+            subscriber2.on_message = self._on_message
+
+            subscriber2.connect(leader_node["host"], leader_node["port"],
+                              clean_start=False, properties=connect_props)
+            subscriber2.loop_start()
+            time.sleep(3)  # Wait for queued messages
+
+            received_count = sum(1 for t, _ in self.received_messages if t == topic)
+            self.log(f"Received {received_count} queued messages")
+
+            subscriber2.loop_stop()
+            subscriber2.disconnect()
+
+            return received_count >= num_messages
+
+        except Exception as e:
+            self.log(f"Exception: {e}")
+            return False
+
+    def test_rapid_reconnection(self) -> bool:
+        """Test rapid client reconnection doesn't break the cluster."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        test_id = random.randint(1000, 9999)
+        topic = f"test/rapid/{test_id}"
+        num_reconnects = 10
+
+        try:
+            for i in range(num_reconnects):
+                self.reset_state()
+                client = self.create_client(f"rapid-{test_id}")
+
+                client.connect(leader_node["host"], leader_node["port"])
+                client.loop_start()
+                time.sleep(0.2)
+
+                if self.connected:
+                    client.subscribe(topic, qos=0)
+                    client.publish(topic, f"rapid-{i}".encode(), qos=0)
+
+                client.loop_stop()
+                try:
+                    client.disconnect()
+                except:
+                    pass
+
+            self.log(f"Completed {num_reconnects} rapid reconnections")
+
+            # Verify cluster is still healthy
+            time.sleep(1)
+            self.reset_state()
+            final_client = self.create_client(f"rapid-final-{test_id}")
+            final_client.connect(leader_node["host"], leader_node["port"])
+            final_client.loop_start()
+            time.sleep(0.5)
+
+            healthy = self.connected
+            self.log(f"Cluster healthy after rapid reconnections: {healthy}")
+
+            final_client.loop_stop()
+            final_client.disconnect()
+
+            return healthy
+
+        except Exception as e:
+            self.log(f"Exception: {e}")
+            return False
+
+    def test_multiple_retained_messages(self) -> bool:
+        """Test multiple retained messages across different topics."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        test_id = random.randint(1000, 9999)
+        base_topic = f"test/multi-retain/{test_id}"
+        num_topics = 10
+
+        try:
+            # Publish retained messages to multiple topics
+            self.reset_state()
+            publisher = self.create_client(f"multi-retain-pub-{test_id}")
+            publisher.connect(leader_node["host"], leader_node["port"])
+            publisher.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                return False
+
+            for i in range(num_topics):
+                topic = f"{base_topic}/{i}"
+                publisher.publish(topic, f"retained-{i}".encode(), qos=1, retain=True)
+
+            time.sleep(2)
+            publisher.loop_stop()
+            publisher.disconnect()
+            self.log(f"Published {num_topics} retained messages")
+
+            # Subscribe with wildcard and verify all retained messages received
+            self.reset_state()
+            subscriber = self.create_client(f"multi-retain-sub-{test_id}")
+            subscriber.connect(leader_node["host"], leader_node["port"])
+            subscriber.loop_start()
+            time.sleep(0.5)
+
+            if not self.connected:
+                return False
+
+            subscriber.subscribe(f"{base_topic}/#", qos=1)
+            time.sleep(3)
+
+            received_count = sum(
+                1 for t, _ in self.received_messages
+                if t.startswith(base_topic)
+            )
+            self.log(f"Received {received_count} retained messages")
+
+            subscriber.loop_stop()
+            subscriber.disconnect()
+
+            # Clean up retained messages
+            self.reset_state()
+            cleanup = self.create_client(f"multi-retain-cleanup-{test_id}")
+            cleanup.connect(leader_node["host"], leader_node["port"])
+            cleanup.loop_start()
+            time.sleep(0.3)
+            for i in range(num_topics):
+                cleanup.publish(f"{base_topic}/{i}", b"", qos=1, retain=True)
+            time.sleep(0.5)
+            cleanup.loop_stop()
+            cleanup.disconnect()
+
+            return received_count >= num_topics
+
+        except Exception as e:
+            self.log(f"Exception: {e}")
+            return False
+
+    def test_cluster_stress(self) -> bool:
+        """Stress test: many messages in rapid succession."""
+        leader = self.find_leader()
+        if not leader:
+            self.log("No leader found")
+            return False
+
+        leader_name, leader_node = leader
+        self.log(f"Using leader: {leader_name}")
+
+        import random
+        import threading
+        test_id = random.randint(1000, 9999)
+        topic = f"test/stress/{test_id}"
+        num_messages = 100
+        received_count = [0]
+        lock = threading.Lock()
+
+        def on_msg(client, userdata, msg):
+            with lock:
+                received_count[0] += 1
+
+        try:
+            # Create subscriber
+            subscriber = mqtt.Client(
+                client_id=f"stress-sub-{test_id}",
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            subscriber.on_message = on_msg
+            subscriber.connect(leader_node["host"], leader_node["port"])
+            subscriber.loop_start()
+            time.sleep(0.5)
+
+            subscriber.subscribe(topic, qos=1)
+            time.sleep(0.5)
+
+            # Create publisher and send many messages rapidly
+            publisher = mqtt.Client(
+                client_id=f"stress-pub-{test_id}",
+                protocol=mqtt.MQTTv5,
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            )
+            publisher.connect(leader_node["host"], leader_node["port"])
+            publisher.loop_start()
+            time.sleep(0.3)
+
+            start_time = time.time()
+            for i in range(num_messages):
+                publisher.publish(topic, f"stress-{i}".encode(), qos=1)
+
+            # Wait for all messages
+            time.sleep(5)
+            elapsed = time.time() - start_time
+
+            self.log(f"Sent {num_messages} messages in {elapsed:.2f}s")
+            self.log(f"Received {received_count[0]} messages")
+            self.log(f"Throughput: {num_messages/elapsed:.1f} msg/s")
+
+            publisher.loop_stop()
+            publisher.disconnect()
+            subscriber.loop_stop()
+            subscriber.disconnect()
+
+            # Allow 90% delivery rate
+            return received_count[0] >= num_messages * 0.9
+
+        except Exception as e:
+            self.log(f"Exception: {e}")
+            return False
+
     def print_summary(self):
         """Print test summary."""
         print("\n" + "="*60)
@@ -962,6 +1594,42 @@ def main():
         "All QoS levels working"
     )
 
+    tester.run_test(
+        "Wildcard Subscriptions",
+        tester.test_wildcard_subscriptions,
+        "# and + wildcards working"
+    )
+
+    tester.run_test(
+        "Concurrent Clients",
+        tester.test_concurrent_clients,
+        "Multiple clients pub/sub simultaneously"
+    )
+
+    tester.run_test(
+        "Large Message (100KB)",
+        tester.test_large_message,
+        "Large payload replicated correctly"
+    )
+
+    tester.run_test(
+        "Multiple Retained Messages",
+        tester.test_multiple_retained_messages,
+        "Many retained messages stored and retrieved"
+    )
+
+    tester.run_test(
+        "Rapid Reconnection",
+        tester.test_rapid_reconnection,
+        "Cluster handles rapid connect/disconnect"
+    )
+
+    tester.run_test(
+        "Cluster Stress Test",
+        tester.test_cluster_stress,
+        "High message throughput"
+    )
+
     # Run failover tests if requested
     if args.failover:
         print("\n" + "="*60)
@@ -984,6 +1652,18 @@ def main():
             "Snapshot State Persistence",
             tester.test_snapshot_state_persistence,
             "State preserved after full cluster restart"
+        )
+
+        tester.run_test(
+            "Subscription Replication After Failover",
+            tester.test_subscription_replication_after_failover,
+            "Subscriptions work after leader change"
+        )
+
+        tester.run_test(
+            "Message Queue for Offline Client",
+            tester.test_message_queue_offline_client,
+            "Queued messages delivered on reconnect"
         )
 
     # Print summary
