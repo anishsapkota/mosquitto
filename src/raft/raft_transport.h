@@ -216,7 +216,8 @@ int raft_transport_send_vote_response(int node_id, uint64_t term, bool vote_gran
 int raft_transport_send_append_entries(int node_id, uint64_t term,
                                        uint64_t prev_log_index, uint64_t prev_log_term,
                                        uint64_t leader_commit,
-                                       void *entries, int n_entries);
+                                       const uint8_t *entry_data, size_t entry_data_len,
+                                       int n_entries);
 
 /**
  * Send append entries response to a peer

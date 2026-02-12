@@ -550,17 +550,20 @@ int raft_transport_send_vote_response(int node_id, uint64_t term, bool vote_gran
 int raft_transport_send_append_entries(int node_id, uint64_t term,
                                        uint64_t prev_log_index, uint64_t prev_log_term,
                                        uint64_t leader_commit,
-                                       void *entries, int n_entries)
+                                       const uint8_t *entry_data, size_t entry_data_len,
+                                       int n_entries)
 {
     struct transport_peer *peer = find_peer(node_id);
     if (!peer) {
         return MOSQ_ERR_NOT_FOUND;
     }
 
-    /* Calculate total message size */
+    /* Calculate total message size including entry wire format:
+     * Each entry: uint64_t term + uint32_t data_len + uint8_t data[data_len] */
     size_t entries_size = 0;
-    /* For now, entries is assumed to be pre-serialized */
-    /* TODO: Implement proper entry serialization */
+    if (n_entries > 0 && entry_data && entry_data_len > 0) {
+        entries_size = sizeof(uint64_t) + sizeof(uint32_t) + entry_data_len;
+    }
 
     struct raft_msg_append_entries msg;
     msg.header.magic = RAFT_MSG_MAGIC;
@@ -575,16 +578,25 @@ int raft_transport_send_append_entries(int node_id, uint64_t term,
     msg.prev_log_index = prev_log_index;
     msg.prev_log_term = prev_log_term;
     msg.leader_commit = leader_commit;
-    msg.n_entries = n_entries;
+    msg.n_entries = (n_entries > 0 && entry_data && entry_data_len > 0) ? n_entries : 0;
 
     /* Send header first */
     if (send_to_peer(peer, &msg, sizeof(msg)) != 0) {
         return MOSQ_ERR_UNKNOWN;
     }
 
-    /* Send entries if any */
-    if (entries_size > 0 && entries) {
-        if (send_to_peer(peer, entries, entries_size) != 0) {
+    /* Send entries in wire format: {term, data_len, data[]} */
+    if (entries_size > 0) {
+        uint64_t entry_term = term;
+        uint32_t data_len = (uint32_t)entry_data_len;
+
+        if (send_to_peer(peer, &entry_term, sizeof(entry_term)) != 0) {
+            return MOSQ_ERR_UNKNOWN;
+        }
+        if (send_to_peer(peer, &data_len, sizeof(data_len)) != 0) {
+            return MOSQ_ERR_UNKNOWN;
+        }
+        if (send_to_peer(peer, entry_data, entry_data_len) != 0) {
             return MOSQ_ERR_UNKNOWN;
         }
     }

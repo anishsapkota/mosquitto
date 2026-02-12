@@ -155,10 +155,11 @@ static void become_candidate(void)
     uint64_t last_log_index = raft_persist_get_last_index();
     uint64_t last_log_term = 0;
     if (last_log_index > 0) {
-        uint8_t *data;
-        size_t data_len;
-        raft_persist_read_entry(last_log_index, &last_log_term, &data, &data_len);
-        mosquitto__free(data);
+        uint8_t *data = NULL;
+        size_t data_len = 0;
+        if (raft_persist_read_entry(last_log_index, &last_log_term, &data, &data_len) == MOSQ_ERR_SUCCESS) {
+            mosquitto__free(data);
+        }
     }
 
     for (int i = 0; i < cluster->peer_state_count; i++) {
@@ -198,7 +199,7 @@ static void become_leader(void)
             last_log_index,
             0, /* TODO: get actual last log term */
             cluster->commit_index,
-            NULL, 0
+            NULL, 0, 0
         );
     }
 }
@@ -330,10 +331,11 @@ static int handle_vote_request(int from_node, const void *msg, size_t msg_len)
         uint64_t last_log_index = raft_persist_get_last_index();
         uint64_t last_log_term = 0;
         if (last_log_index > 0) {
-            uint8_t *data;
-            size_t data_len;
-            raft_persist_read_entry(last_log_index, &last_log_term, &data, &data_len);
-            mosquitto__free(data);
+            uint8_t *data = NULL;
+            size_t data_len = 0;
+            if (raft_persist_read_entry(last_log_index, &last_log_term, &data, &data_len) == MOSQ_ERR_SUCCESS) {
+                mosquitto__free(data);
+            }
         }
 
         /* Check if candidate's log is at least as up-to-date */
@@ -448,8 +450,56 @@ static int handle_append_entries(int from_node, const void *msg, size_t msg_len)
     }
 
     if (success && req->n_entries > 0) {
-        /* Append entries - TODO: parse entries from message */
-        /* For now, entries handling is simplified */
+        /* Parse and persist entries from the message.
+         * Wire format per entry: uint64_t term + uint32_t data_len + uint8_t data[data_len] */
+        const uint8_t *entry_ptr = (const uint8_t *)msg + sizeof(struct raft_msg_append_entries);
+        size_t remaining = msg_len - sizeof(struct raft_msg_append_entries);
+        uint64_t entry_index = req->prev_log_index + 1;
+
+        for (uint32_t i = 0; i < req->n_entries && remaining > 0; i++) {
+            uint64_t entry_term;
+            uint32_t data_len;
+
+            if (remaining < sizeof(uint64_t) + sizeof(uint32_t)) break;
+
+            memcpy(&entry_term, entry_ptr, sizeof(uint64_t));
+            entry_ptr += sizeof(uint64_t);
+            remaining -= sizeof(uint64_t);
+
+            memcpy(&data_len, entry_ptr, sizeof(uint32_t));
+            entry_ptr += sizeof(uint32_t);
+            remaining -= sizeof(uint32_t);
+
+            if (data_len > remaining) break;
+
+            /* Check for conflicting entries */
+            uint64_t existing_last = raft_persist_get_last_index();
+            if (entry_index <= existing_last) {
+                uint64_t existing_term;
+                uint8_t *existing_data;
+                size_t existing_data_len;
+                if (raft_persist_read_entry(entry_index, &existing_term,
+                                            &existing_data, &existing_data_len) == 0) {
+                    mosquitto__free(existing_data);
+                    if (existing_term == entry_term) {
+                        /* Same entry already exists, skip */
+                        entry_ptr += data_len;
+                        remaining -= data_len;
+                        entry_index++;
+                        continue;
+                    }
+                    /* Conflict: truncate from this index onwards */
+                    raft_persist_truncate_log(entry_index);
+                }
+            }
+
+            /* Persist the entry */
+            raft_persist_append_entry(entry_index, entry_term, entry_ptr, data_len);
+
+            entry_ptr += data_len;
+            remaining -= data_len;
+            entry_index++;
+        }
     }
 
     if (success && req->leader_commit > cluster->commit_index) {
@@ -738,6 +788,13 @@ void raft_cluster_stop(void)
 {
     if (!cluster) return;
 
+    /* Create snapshot before stopping for state persistence across restart */
+    if (cluster->running && cluster->last_applied > 0) {
+        log__printf(NULL, MOSQ_LOG_INFO, "Raft: Creating shutdown snapshot at index %lu",
+                    (unsigned long)cluster->last_applied);
+        raft_cluster_create_snapshot();
+    }
+
     cluster->running = false;
     raft_transport_stop();
 
@@ -813,7 +870,7 @@ void raft_cluster_tick(void)
                     cluster->peer_states[i].next_index - 1,
                     0, /* TODO: actual prev log term */
                     cluster->commit_index,
-                    NULL, 0
+                    NULL, 0, 0
                 );
             }
             cluster->last_heartbeat_ms = now_ms;
@@ -989,7 +1046,7 @@ static int propose_entry_internal(const uint8_t *entry_data, size_t entry_len,
             new_index - 1,
             0, /* TODO: actual prev log term */
             cluster->commit_index,
-            (void *)entry_data, 1
+            entry_data, entry_len, 1
         );
     }
 
